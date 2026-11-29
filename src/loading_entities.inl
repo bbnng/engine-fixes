@@ -101,6 +101,7 @@ bool is_return(std::uintptr_t v) {
 unsigned scan(std::uintptr_t esp,std::uintptr_t limit,std::uintptr_t base,std::uint32_t* out) {
     if (!base || esp>=base || esp<limit || base-esp>stack_window) return 0;
     std::uintptr_t p=(esp+3)&~static_cast<std::uintptr_t>(3);
+    if (p>=base) return 0;
     const std::uintptr_t end=base-p>scan_bytes?p+scan_bytes:base;
     unsigned n=0;
     for (;p+4<=end && n<frames;p+=4) {
@@ -161,7 +162,7 @@ bool start(HANDLE thread_handle,const NT_TIB* tib) {
     target=thread_handle; target_tib=tib;
     if (!timer) timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,TIMER_MODIFY_STATE|SYNCHRONIZE);
     worker=CreateThread(nullptr,64*1024,run,nullptr,STACK_SIZE_PARAM_IS_A_RESERVATION,nullptr);
-    if (!worker) { CloseHandle(wake); wake=nullptr; return false; }
+    if (!worker) { CloseHandle(wake); wake=nullptr; if (timer) { CloseHandle(timer); timer=nullptr; } target=nullptr; return false; }
     return true;
 }
 bool stop(DWORD timeout) {
@@ -171,6 +172,7 @@ bool stop(DWORD timeout) {
     if (WaitForSingleObject(worker,timeout)!=WAIT_OBJECT_0) return false; // retained, never terminated
     CloseHandle(worker); CloseHandle(wake); worker=nullptr; wake=nullptr;
     if (timer) { CloseHandle(timer); timer=nullptr; }
+    target=nullptr;
     return true;
 }
 void tag(unsigned part,int cls) { InterlockedExchange(&tag_part,static_cast<LONG>(part)); InterlockedExchange(&tag_cls,cls); }
@@ -661,6 +663,7 @@ void unhook_all(std::uintptr_t base) {
     for (unsigned site:{0x1a2ec5u,0x1a3023u,0x1a3006u,0x1a2ee5u,0x1a3129u,0x1a316au,0x1a31ecu,0x1a313du,0x1a33a7u})
         host->unhook(host->context,reinterpret_cast<void*>(base+site));
 }
+HANDLE sampler_thread_handle=nullptr;
 void attach(std::uintptr_t base) {
     if (!enabled || gone || markers || GetCurrentThreadId()!=thread) return;
     const unsigned n=hook_all(base);
@@ -670,11 +673,12 @@ void attach(std::uintptr_t base) {
         sprintf_s(line,"Loading entities: breakdown unavailable (%u/9 entity hooks; partial hooks removed).",n); host->log(line); return;
     }
     markers=true;
-    if (sampler_wanted) {
+    if (sampler_wanted && !sampling::worker) {
         HANDLE self=nullptr;
         if (!DuplicateHandle(GetCurrentProcess(),GetCurrentThread(),GetCurrentProcess(),&self,THREAD_SUSPEND_RESUME|THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION,FALSE,0)) self=nullptr;
         if (!sampling::enum_modules) if (auto k=GetModuleHandleW(L"kernel32.dll")) sampling::enum_modules=reinterpret_cast<sampling::EnumModules>(GetProcAddress(k,"K32EnumProcessModules"));
         if (!self || !sampling::enum_modules || !sampling::start(self,reinterpret_cast<const NT_TIB*>(NtCurrentTeb()))) { if (self) CloseHandle(self); host->log("Loading entities: sampler unavailable; class/part breakdown only."); }
+        else sampler_thread_handle=self;
     }
     sprintf_s(line,"Loading entities: 9/9 entity hooks installed; sampler %s (read-only timing).",sampling::worker?"ready":"off"); host->log(line);
 }
@@ -682,6 +686,7 @@ void BLSE_CALL on_restart(const char*,const void*,size_t,void*) {
     if (gone || GetCurrentThreadId()!=thread) return;
     gone=true; observing=false; record_open=false; InterlockedExchange(&sampling::armed,0);
     const bool stopped=sampling::stop(250);
+    if (stopped && sampler_thread_handle) { CloseHandle(sampler_thread_handle); sampler_thread_handle=nullptr; }
     host->log(stopped?"Loading entities stopped after engine restart (use a fresh process for further captures).":
                       "Loading entities stopped after engine restart; sampler thread still exiting (retained, not terminated).");
 }

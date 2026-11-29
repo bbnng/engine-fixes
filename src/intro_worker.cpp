@@ -442,7 +442,7 @@ void release_sound(Session& s) noexcept {
 // The engine creates its own DirectSound device in S_Init, deep inside Host_Init. That
 // creation takes about 1-2 ms while another DirectSound object in the process that has
 // played a stream is still alive, and about 0.1-1.0 s when none is (endpoint wake; measured
-// by tests/dsound_warmup_probe.cpp and in-game sound_device timings). A held session
+// in-game via sound_device timings). A held session
 // therefore keeps its now buffer-less IDirectSound until main has finished Load (handoff),
 // or until release/abort/timeout, instead of dropping it when the user skips all videos
 // before S_Init. Only an idle device object is kept: no buffers, no playback, no Bink.
@@ -658,7 +658,7 @@ void run(Session& s) noexcept {
     }
     SetEvent(s.worker->videos_done);
     logf(s,"videos done at %.1f ms%s",elapsed_ms(s),s.worker->close_requested.load()?" (close requested)":"");
-    if (s.shown && !s.aborted) hold(s);
+    if (s.shown && s.first_frame && !s.aborted) hold(s);
     release_held_sound(s,"at worker exit"); // abort raced the hold check, or hold failed
     s.covering.store(false);
     destroy_window(s);

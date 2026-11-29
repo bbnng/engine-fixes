@@ -432,7 +432,7 @@ int __stdcall scan(void* path,const char* pattern,int from_node) {
     if (extension_length && !extensions) return native(path,pattern,from_node,native_pattern);
     if (extension_length && !extension_ok) { ++extension_unverified; return native(path,pattern,from_node,native_pattern); }
     if (from_node==-1) return native(path,pattern,from_node,native_start);
-    if (!guards_ok()) return native(path,pattern,from_node,native_guard);
+    if (!path || !guards_ok()) return native(path,pattern,from_node,native_guard);
     Pack* p=find(path);
     if (!p) return native(path,pattern,from_node,native_index);
     if (!same_tree(*p)) { p->usable=false; return native(path,pattern,from_node,stale); }

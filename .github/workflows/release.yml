@@ -1,5 +1,18 @@
 name: Build and Package
 
+# Every push and pull request builds and packages the mod. Pushing a version tag (for example
+# 1.4) also publishes a GitHub release with the archives built here, so every released binary
+# comes from this workflow.
+#
+# Code signing (SignPath): off until the repository variable SIGNPATH_ORGANIZATION_ID is set.
+# Then the binaries are signed before packaging. Needed settings (Settings > Secrets and
+# variables > Actions):
+#   secret   SIGNPATH_API_TOKEN
+#   variable SIGNPATH_ORGANIZATION_ID
+#   variable SIGNPATH_PROJECT_SLUG          (default: engine-fixes)
+#   variable SIGNPATH_SIGNING_POLICY_SLUG   (default: release-signing)
+#   variable SIGNPATH_ARTIFACT_CONFIG_SLUG  (optional; the project's default when empty)
+
 on:
   push:
     branches: [main]
@@ -23,16 +36,64 @@ jobs:
         shell: cmd
         run: build.cmd
 
-      - name: Package release archive
+      - name: Upload unsigned binaries
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-fixes-unsigned
+          path: |
+            build/engine_fixes.dll
+            build/engine_fixes_intro.vtm
+          if-no-files-found: error
+
+      - name: Sign binaries (SignPath)
+        if: vars.SIGNPATH_ORGANIZATION_ID != '' && github.event_name != 'pull_request'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'engine-fixes' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: build
+
+      - name: Package release archives
         shell: pwsh
         run: |
           python tools/package_release.py
           Get-ChildItem dist/*.zip | Select-Object Name, Length
 
-      - name: Upload build artifact
-        id: upload
+      - name: Upload archives
         uses: actions/upload-artifact@v4
         with:
           name: engine-fixes
           path: dist/EngineFixes-*.zip
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-fixes
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          notes=".github/release-notes/${TAG}.md"
+          if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+          gh release create "$TAG" dist/EngineFixes-*.zip --verify-tag \
+            --title "Engine Fixes and Tweaks ${TAG}" "$@"

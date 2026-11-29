@@ -86,6 +86,7 @@ void begin() {
     sound_schemes::requested_cache=enabled("startup_sound_scheme_cache","0");
     pack_prefix::reset(); pack_prefix::requested=enabled("startup_pack_prefix","0");
     factory_ready=call_hook(engine_base,0x1bd68,0xa2470,reinterpret_cast<void*>(probe_factory),reinterpret_cast<void**>(&original_factory),"client_factory_boundary");
+    if (split_role()==BLSE_SPLIT_WORLD && pack_prefix::requested) pack_prefix::install();
     if (call_hook(engine_base,0x118d12,0x13eef0,reinterpret_cast<void*>(probe_sentences),reinterpret_cast<void**>(&original_sentences),"sound_sentences")) coverage|=1u<<sentences;
     if (call_hook(engine_base,0x118db5,0x13b9b0,reinterpret_cast<void*>(probe_device),reinterpret_cast<void**>(&original_device),"sound_device")) coverage|=1u<<device;
     if (call_hook(engine_base,0x118e7b,0x1318c0,reinterpret_cast<void*>(probe_dsp),reinterpret_cast<void**>(&original_dsp),"sound_dsp")) coverage|=1u<<dsp;

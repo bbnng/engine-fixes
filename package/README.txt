@@ -1,4 +1,4 @@
-Engine Fixes and Tweaks 1.3.1
+Engine Fixes and Tweaks 1.4
 for Vampire: The Masquerade - Bloodlines
 ==========================================
 
@@ -85,6 +85,13 @@ FIXES
 - Environmental Effects audio echo: enabling Environmental Effects (dsp_on 1) no longer
   applies the broken master-bus wall-delay (dsp_spatial preset 40) or overflows MDY_Alloc
   with +INF, while keeping room reverb, underwater, Frenzy and speaker effects intact.
+- Stiff upright feeding victims: feeding victims (especially patrolling/walking NPCs) no
+  longer snap upright into standing idle mid-feed, and mismatched attacker/victim feeding
+  animations stay in sync.
+- Missing walls and props during feeding: nearby walls and props remain visible during
+  feeding; only ceilings and geometry that actually block the feeding camera are hidden.
+- Invisible player and victim during feeding: the player and victim no longer disappear
+  when the feeding camera orbits into a wall or across an area portal.
 
 
 PERFORMANCE

@@ -18,7 +18,7 @@
 #include "build_check.h"
 #pragma comment(lib, "bcrypt.lib")
 
-BLSE_PLUGIN_INFO("engine_fixes", "1.3.1", "Engine Fixes and Tweaks", "Engine and game-code bug fixes for Bloodlines, faster startup and loading, plus optional tweaks", "0.6.1", nullptr);
+BLSE_PLUGIN_INFO("engine_fixes", "1.4", "Engine Fixes and Tweaks", "Engine and game-code bug fixes for Bloodlines, faster startup and loading, plus optional tweaks", "0.6.1", nullptr);
 
 namespace {
 const BLSE_HostAPI* host;
@@ -28,7 +28,7 @@ const char* const server_profile = "vtmb-x86-80d73e74-9d00b2c1-c546f4de-2ce854dd
 // Settings live in themed INI sections. A key is looked up in every section (names are unique),
 // then in the old [Fixes] section of pre-1.0 INIs, and is never written back: a missing key uses
 // its default, so the INI only holds what the user sees and changes.
-const char* const setting_sections[] = {"Fixes", "Performance", "Tweaks", "EyeGlances", "Startup", "Effects", "Eyes", "NPCAnimation"};
+const char* const setting_sections[] = {"Fixes", "Performance", "Tweaks", "EyeGlances", "Startup", "Effects", "Eyes", "NPCAnimation", "Feeding"};
 bool read_setting(const char* key, char* out, size_t capacity) {
     for (const char* section : setting_sections) {
         size_t size = 0;
@@ -317,6 +317,7 @@ void install_idle_consistency() {
 #include "posture_blend.inl"
 #include "npc_steering.inl"
 #include "eye_glance.inl"
+#include "feeding_fixes.inl"
 
 // --- Client pose build (client.dll 0x100979b0): scope for NPC pose interpolation ---
 using PoseBuild = int (__thiscall*)(void*, int, int, int);
@@ -580,6 +581,8 @@ void BLSE_CALL start_when_ready(const char*, const void*, size_t, void*) {
     if (world && enabled("npc_move_yaw_smoothing")) install_move_yaw_smoothing();
     if (screen && enabled("npc_pose_interpolation")) install_pose_interpolation();
     if (screen && enabled("npc_posture_blend")) install_posture_blend();
+    if (world) feeding_fixes::install_world();
+    if (screen) feeding_fixes::install_screen();
     if (screen && enabled("water_clip_plane")) water_clip_plane::install();
     if (screen && enabled("dsp_spatial_fix")) dsp_audio::install();
     if (world) install_eye_glance(); // [EyeGlances] enabled=1/0
@@ -605,6 +608,7 @@ void BLSE_CALL rearm_after_restart(const char*, const void*, size_t, void*) {
     server_base = 0;
     client = 0;
     glance_server = 0;
+    feeding_fixes::reset_on_restart();
     perf_runtime::reset_on_restart();
     reset_npc_state(nullptr, nullptr, 0, nullptr);
     if (!startup_subscription) startup_subscription = host->subscribe(host->context, BLSE_MSG_GAME_FRAME, start_when_ready, nullptr);

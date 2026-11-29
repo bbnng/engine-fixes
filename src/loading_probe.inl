@@ -492,7 +492,7 @@ void owner_name(const void* address,char* out,size_t capacity) {
     wchar_t path[MAX_PATH]; const DWORD n=GetModuleFileNameW(owner,path,MAX_PATH);
     if (!n || n>=MAX_PATH) return;
     const wchar_t* leaf=path; for (const wchar_t* p=path;*p;++p) if (*p==L'\\' || *p==L'/') leaf=p+1;
-    sprintf_s(out,capacity,"%ls",leaf);
+    _snprintf_s(out,capacity,_TRUNCATE,"%ls",leaf);
 }
 bool code_hook(std::uintptr_t base,unsigned rva,const unsigned char* bytes,size_t size,void* detour,void** saved_original,const char* label) {
     const int result=host->hook_function(host->context,reinterpret_cast<void*>(base+rva),bytes,size,detour,saved_original);

@@ -20,6 +20,9 @@ A [BLSE](https://gitlab.com/bigbannng/bloodlines-script-extender) plugin for *Va
 | `npc_posture_blend` | Smoothly blends NPC posture transitions (standing, seated, low, lying) |
 | `water_clip_plane` | Fixes fixed-function water clip planes so water refraction passes do not corrupt non-bumped surfaces |
 | `dsp_spatial_fix` | Fixes hollow/echoey Environmental Effects (`dsp_on 1`) audio by bypassing the buggy master-bus wall-delay (`dsp_spatial` preset 40) and guarding `MDY_Alloc`'s `+INF` rate overflow |
+| `feeding_victim_animation` | Stops feeding victims (especially patrolling/walking NPCs) from snapping upright into standing idle mid-feed, and keeps mismatched attacker/victim animations in sync |
+| `feeding_wall_culling` | Keeps nearby walls and props visible during feeding; only hides ceilings and walls/props that actually block the feeding camera |
+| `feeding_visibility_fix` | Prevents the player and feeding victim from turning invisible when the feeding camera orbits into a wall or across an area portal |
 
 **Performance** (`[Performance]`)
 
