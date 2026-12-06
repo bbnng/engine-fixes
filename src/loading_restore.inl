@@ -1,14 +1,14 @@
 // Engine Fixes and Tweaks for Vampire: The Masquerade - Bloodlines.
 // Copyright (c) 2026 bigbannng. GPL-3.0-only with additional terms: see LICENSE and NOTICE.
-// Child phases of the server's LevelInit during a timed load (2026-11-14). Read-only diagnostic.
+// Child phases of the server's LevelInit during a timed load. Read-only diagnostic.
 // Include inside engine_fixes.cpp's unnamed namespace AFTER loading_probe.inl and call
 // loading::restore::install() right after loading::install() in BLSE_PluginLoad.
 //
-// Why: 1.1.0.12 captures show server_init (vampire.dll+0x11a7a0, CServerGameDLL::LevelInit)
+// Why: timed loads show server_init (vampire.dll+0x11a7a0, CServerGameDLL::LevelInit)
 // with 2641 ms exclusive time on the first save load of a process versus 364 ms on the immediate
 // reload of the same save; model loading, model dependencies, render setup and disk opens are
-// already separate probe scopes and are NOT in that exclusive time. The static call tree (IDA
-// headless on the hash-verified copies) is, for a save load:
+// already separate probe scopes and are NOT in that exclusive time. The static call tree (IDA on
+// the hash-verified game files) is, for a save load:
 //   LevelInit -> engine LoadGameState (CSaveRestore vtable +0x24, engine+0x975f0)
 //                  -> read the .HL? state (engine+0x97070)
 //                  -> server Restore (CServerGameDLL slot 21, vampire+0x11b300)
@@ -102,12 +102,6 @@ public:
     ~Phase() { stop(); }
     Phase(const Phase&)=delete; Phase& operator=(const Phase&)=delete;
 };
-// Optional observer of the entity block handler (loading_entities.inl). enter/leave run on the main
-// thread around the native call, only while the entities phase is being timed (inside its scope);
-// attach runs once, after the server phases, with the hash-verified vampire.dll base.
-struct EntityObserver { void (*enter)()=nullptr; void (*leave)()=nullptr; void (*attach)(std::uintptr_t)=nullptr; };
-EntityObserver entity_observer;
-
 // --- wrappers: thiscall natives through __fastcall (edx unused by every target, checked) ---
 using This2=Raw(__thiscall*)(void*,const void*,int);              // ret 8
 using This1=Raw(__thiscall*)(void*,const void*);                  // ret 4
@@ -122,14 +116,7 @@ Raw __fastcall probe_load_state(void* self,void*,const void* name,int create) { 
 Raw __fastcall probe_read_state(void* self,void*,const void* name) { Phase p(read_state); return orig_read_state(self,name); }
 Raw __fastcall probe_adjacent(void* self,void*,const void* old,int landmark) { Phase p(adjacent); return orig_adjacent(self,old,landmark); }
 Raw __fastcall probe_server_restore(void* self,void*,void* data,int a,int b) { Phase p(server_restore); return orig_server_restore(self,data,a,b); }
-Raw __fastcall probe_entities(void* self,void*,void* data,int a,int b) {
-    Phase p(entities);
-    const bool observed=p.live() && entity_observer.enter && entity_observer.leave;
-    if (observed) entity_observer.enter();
-    const Raw result=orig_entities(self,data,a,b);
-    if (observed) entity_observer.leave();
-    return result;
-}
+Raw __fastcall probe_entities(void* self,void*,void* data,int a,int b) { Phase p(entities); return orig_entities(self,data,a,b); }
 Raw __fastcall probe_python(void* self,void*,void* data,int a,int b) { Phase p(python); return orig_python(self,data,a,b); }
 Raw __fastcall probe_physics(void* self,void*,void* data,int a,int b) { Phase p(physics); return orig_physics(self,data,a,b); }
 Raw __fastcall probe_ai(void* self,void*,void* data,int a,int b) { Phase p(ai); return orig_ai(self,data,a,b); }
@@ -215,7 +202,6 @@ void BLSE_CALL attach_task(void*) {
         if (!server_profile_supported()) { host->log("Loading restore: server phases unavailable (unverified vampire.dll); engine phases only."); return; }
         const unsigned n=hook_server(reinterpret_cast<std::uintptr_t>(server));
         char line[128]; sprintf_s(line,"Loading restore: %u/9 server phase hooks installed.",n); host->log(line);
-        if (orig_entities && entity_observer.attach) entity_observer.attach(reinterpret_cast<std::uintptr_t>(server));
         return;
     }
     if (++attach_attempts>=4096) { server_attached=true; host->log("Loading restore: server phases unavailable (server interface not ready)."); return; }

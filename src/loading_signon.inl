@@ -1,6 +1,6 @@
 // Engine Fixes and Tweaks for Vampire: The Masquerade - Bloodlines.
 // Copyright (c) 2026 bigbannng. GPL-3.0-only with additional terms: see LICENSE and NOTICE.
-// Signon tail of a load (2026-11-14): what runs between the native load function's return and
+// Signon tail of a load: what runs between the native load function's return and
 // signon 3/3. Include inside engine_fixes.cpp's unnamed namespace AFTER loading_probe.inl and call
 // loading::signon::install() right after loading::install() in BLSE_PluginLoad.
 //

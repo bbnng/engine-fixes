@@ -1,7 +1,6 @@
 // Engine Fixes and Tweaks for Vampire: The Masquerade - Bloodlines.
 // Copyright (c) 2026 bigbannng. GPL-3.0-only with additional terms: see LICENSE and NOTICE.
-// Opt-in loading profiler ([Loading] loading_trace=1; off when missing). Port of the 0.10.1
-// research probe to the current plugin (2026-11-14). Read-only timing: no loading, save,
+// Opt-in loading profiler ([Loading] loading_trace=1; off when missing). Read-only timing: no loading, save,
 // Python, wait or gameplay behavior is changed. Included inside engine_fixes.cpp's unnamed
 // namespace AFTER restart_startup.inl (uses host, supported(), server_profile and
 // build_check.h). Timed hooks do no heap allocation and no logging; the
@@ -282,7 +281,7 @@ void model_entry(const void* record) {
 // save when eax is 0. Build 1.1.0.10 declared it void and returned Scope::stop()'s value
 // instead, which is 0 outside a timed load, so every quicksave/manual save/autosave showed
 // ID_SaveFailed_0. Narrower declarations (char/bool) would likewise leave stale upper bits.
-// Stack cleanup per wrapper matches each native's ret N (rechecked 2026-11-14).
+// Stack cleanup per wrapper matches each native's ret N.
 using Raw=std::uint64_t;
 std::uint32_t low(Raw value) { return static_cast<std::uint32_t>(value); }
 using Transition=Raw(__cdecl*)(int,const char*,const char*);

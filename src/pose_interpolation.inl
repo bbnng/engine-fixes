@@ -5,7 +5,7 @@
 // The server sends NPC pose parameters (for walkers: move_yaw, the legs' movement direction)
 // once per AI think, about every 100 ms. This client build does not interpolate them: the
 // value is used as-is until the next update, so the leg blend changes in visible 10 Hz steps
-// (captured walking-0.8.2-2026-11-12-1641.log: pose 0 holds for ~0.1 s, then jumps up to 36
+// (in game: pose 0 holds for ~0.1 s, then jumps up to 36
 // degrees) while the body's position and facing move smoothly every frame.
 //
 // Inside the existing client pose-build hook (client+0x979b0), each changed networked value

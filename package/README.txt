@@ -1,4 +1,4 @@
-Engine Fixes and Tweaks 1.4
+Engine Fixes and Tweaks 1.4.1
 for Vampire: The Masquerade - Bloodlines
 ==========================================
 
@@ -107,7 +107,8 @@ TWEAKS
 On by default; each can be switched off.
 - Smoother NPC steering: NPCs walking around each other or obstacles no longer zig-zag,
   flick into a sidestep or backpedal, or stall for a moment. Their steering is smoothed,
-  and the game's own direction is used whenever the smoothed one would be blocked.
+  and the game's own direction is used whenever the smoothed one would be blocked, close to
+  a waypoint, or while an NPC is walking a scripted scene.
 - Leg direction smoothing: limits how fast the legs' walking-direction blend can change.
 - Relaxed eyes for Knox: Knox Gorman's eyes are opened very wide, so he seems to stare.
   His upper eyelids are relaxed; how much is adjustable.

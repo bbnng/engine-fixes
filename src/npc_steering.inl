@@ -6,7 +6,7 @@
 //   0x1030a0d0 CAI_PlaneSolver::RunMoveSolver(goal, trace, probe, oscillation, out) thiscall, retn 14h.
 //              Re-solves the walking direction from scratch every time it runs. Only 10-20 %
 //              of the old direction/velocity is blended in, so in crowds the result can swing
-//              100-200 degrees between AI thinks (captured: walking-0.8.0-2026-11-12-1558.log).
+//              100-200 degrees between AI thinks.
 //   0x102e19e0 CAI_Motor::MoveFacing(goal) thiscall, retn 4. Receives the final ground move
 //              direction (goal+12) and stores move_yaw = move dir - body yaw at NPC+0x63ec.
 //   0x102bf310 NPC: SetPoseParameter("move_yaw", NPC+0x63ec), once per NPC think.
@@ -16,7 +16,7 @@
 // ideal yaw +52, yaw speed +56. UpdateYaw (0x102e1e20) turns the body (NPC vtable +884,
 // GetLocalAngles, y at +4) at (int)yaw_speed * 10 degrees per second; motor +44 is the time of
 // the last yaw update.
-// 0.8.4: goal.facing is not the walking direction while avoiding (captured 16:51: faces_move was 0
+// 0.8.4: goal.facing is not the walking direction while avoiding (in game, faces_move was 0
 // for almost every avoidance think), so "faces_move" now only means: no facing target pulls the
 // ideal yaw away from goal.facing, and the NPC is not set to walk backwards. The leg clamp is also
 // applied in MoveFacing, before the game turns the body and walks, so direction changes that do
@@ -34,7 +34,7 @@ struct SteeringState {
     float origin[3] = {};
     bool has_origin = false, clamped = false;
 };
-// 0.8.5 (captured 16:58:04, walking-0.8.4-...-1657.log): a MoveFacing clamp in a think where the
+// 0.8.5: a MoveFacing clamp in a think where the
 // avoidance solver had already chosen a checked direction pushed the step into the obstacle and
 // the NPC stood still for one think. The MoveFacing clamp now skips any think in which the solver
 // ran for that NPC, and a clamped step that does not move suspends it for that NPC for 2 s.
@@ -57,13 +57,45 @@ float steering_turn_rate = 360.0f, move_yaw_rate = 360.0f, steering_max_leg_angl
 // backpedaling (faces_move == false) stay uncapped.
 float walk_max_move_yaw = 10.0f, walk_move_yaw_rate = 120.0f;
 unsigned steering_damped_count = 0, move_yaw_smoothed_count = 0, leg_clamp_count = 0, leg_clamp_skipped = 0, leg_clamp_suspended = 0;
-// 0.8.6 (captured 17:07:03, walking-0.8.5-...-1705.log): a damped direction can fail the obstacle
+// 0.8.6: a damped direction can fail the obstacle
 // check in CAI_PlaneSolver::Solve (0x1030aea0, thiscall(goal, probe, out), retn 0Ch). Solve then
 // fails, and the NPC either stands still for a think or the navigator snaps to another route.
 // Solve is now hooked: if it fails after the damping changed the direction, it runs again with the
 // game's own solver result, so damping never costs a step.
 unsigned solve_retries = 0, solve_retry_saved = 0;
 thread_local bool steering_bypass = false, steering_changed = false;
+// 1.4.1 (NPCs walking in circles, e.g. the Sin Bin peep-show dancer and Mandarin): the
+// turn limit gives a walking NPC a minimum turning circle (radius = speed / body turn rate). A
+// waypoint inside that circle, beside the NPC, can never be reached: each clamped step keeps the
+// same distance to it, so the NPC orbits it until its script or schedule gives up. Neither earlier
+// safety net sees this: the NPC keeps moving (no blocked step) and the curved step is clear (Solve
+// accepts it). Two guards now hand the step back to the game's own direction:
+//  - near a waypoint (closer than one turning circle across plus a margin), no damping or clamp;
+//  - no progress toward the same waypoint for 1 s: damping and clamp suspended for 3 s.
+struct WaypointProgress {
+    const void* npc = nullptr;
+    float target[3] = {};
+    float best = 0, best_time = 0, last_time = -1;
+};
+WaypointProgress waypoint_progress[256];
+unsigned steering_near_waypoint = 0, steering_orbit_suspended = 0;
+// 1.4.1 ("A Bounty for the Hunter": Carson's cell door in sm_basement_1 swings
+// open and shut again, so Carson cannot leave): a scripted_sequence walk is choreography. After the
+// player's body (npc_VPlayerController) knocks the switch, the map walks it away from the door while
+// the door swings outward. The damping made that walk start along the old facing, toward the door,
+// and a door blocked while opening reverses in VTMB even with wait -1. Scripted walks (player body,
+// Carson's walk-out, any NPC in a scripted_sequence) now keep the game's own direction.
+// IDA (vampire.dll): CAI_BaseNPC m_NPCState at +0x5cc0 (datadesc "m_NPCState"), m_IdealNPCState
+// +0x5cc4. Read in game in sm_basement_1: 4 while running a scripted_sequence, for
+// the player controller and for Carson; 1 while idle.
+constexpr int npc_state_script = 4;
+unsigned steering_scripted_skipped = 0;
+bool scripted_move(const void* npc) {
+    __try {
+        return npc && *reinterpret_cast<const int*>(static_cast<const unsigned char*>(npc) + 0x5cc0) == npc_state_script;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
 
 float wrap_degrees(float angle) {
     if (!std::isfinite(angle)) return 0.0f;
@@ -94,6 +126,57 @@ ClampGuard& clamp_guard(const void* npc) {
 MoveYawState& move_yaw_slot(const void* npc) {
     return move_yaw_states[(reinterpret_cast<std::uintptr_t>(npc) >> 4) % 256];
 }
+WaypointProgress& progress_slot(const void* npc) {
+    return waypoint_progress[(reinterpret_cast<std::uintptr_t>(npc) >> 4) % 256];
+}
+
+// Pure check: is the waypoint close enough that a turn-limited NPC could circle it instead of
+// reaching it? `turn_rate` in degrees per second; unknown speed or rate leaves only the margin.
+bool near_waypoint(float distance, float speed, float turn_rate) {
+    if (!std::isfinite(distance) || distance < 0.0f) return false;
+    float radius = 0.0f;
+    if (std::isfinite(speed) && speed > 0.0f && std::isfinite(turn_rate) && turn_rate > 0.0f)
+        radius = speed / (turn_rate / 57.29577951308232f);
+    return distance < 2.0f * radius + 24.0f;
+}
+
+// Pure check, called once per move: true when the NPC has walked toward the same waypoint for over
+// 1 s without getting at least 4 units closer than its best so far (circling it). A new waypoint
+// (moved more than 8 units) or a gap of more than 0.5 s starts a new measurement.
+bool waypoint_stalled(WaypointProgress& p, const void* npc, const float target[3], float distance, float now) {
+    if (!npc || !std::isfinite(distance) || !std::isfinite(now)) return false;
+    const float gap = now - p.last_time;
+    const bool same = p.npc == npc && gap >= 0.0f && gap <= 0.5f &&
+        std::fabs(target[0] - p.target[0]) <= 8.0f && std::fabs(target[1] - p.target[1]) <= 8.0f &&
+        std::fabs(target[2] - p.target[2]) <= 8.0f;
+    if (!same) {
+        p = {npc, {target[0], target[1], target[2]}, distance, now, now};
+        return false;
+    }
+    p.last_time = now;
+    if (distance < p.best - 4.0f) {
+        p.best = distance;
+        p.best_time = now;
+        return false;
+    }
+    if (now - p.best_time <= 1.0f) return false;
+    p.best = distance; // measure again from here
+    p.best_time = now;
+    return true;
+}
+
+// The NPC's 2D distance to the goal's waypoint, or -1 when it cannot be read.
+float waypoint_distance(const void* npc, const float* goal) {
+    __try {
+        const auto vtable = *reinterpret_cast<void* const* const*>(npc);
+        const float* origin = reinterpret_cast<const float* (__thiscall*)(const void*)>(vtable[880 / 4])(npc);
+        if (!origin) return -1.0f;
+        const float dx = goal[0] - origin[0], dy = goal[1] - origin[1];
+        const float d = std::sqrt(dx * dx + dy * dy);
+        return std::isfinite(d) ? d : -1.0f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return -1.0f;
+}
 
 // Pure decision used by the hook and the offline tests. Returns the direction (degrees) the
 // NPC may take now: the solver's choice, limited to `rate` degrees per second away from the
@@ -105,7 +188,7 @@ MoveYawState& move_yaw_slot(const void* npc) {
 // where the body will face after this think, so the legs show a curve, not a sidestep.
 // 0.8.5: `follow` (0..1) is the share of the remaining angle toward the solver's choice taken per
 // 0.1 s toward the same target, so a solver flip-flopping between two gaps averages out instead of
-// swinging the body back and forth (captured 16:57:53-55: -48, -3, -54, -105, -51, -105). 1 = off.
+// swinging the body back and forth (seen in game: -48, -3, -54, -105, -51, -105). 1 = off.
 bool damped_steering_yaw(const SteeringState& last, const void* npc, const float target[3],
                          float now, float rate, float solved, float& result, float max_leg = 0.0f,
                          float follow = 1.0f) {
@@ -227,6 +310,32 @@ void record_facing_state(const void* motor, const float* goal, bool clamped = fa
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
+// 1.4.1: once per move, before anything else. Circling one waypoint for 1 s suspends the damping
+// and the leg clamp for that NPC for 3 s, so the game's own direction walks it onto the waypoint.
+void watch_waypoint_progress(const void* motor, const float* goal) {
+    __try {
+        const void* npc = *reinterpret_cast<void* const*>(static_cast<const unsigned char*>(motor) + 4);
+        if (!npc || *reinterpret_cast<const int*>(reinterpret_cast<const unsigned char*>(goal) + 48) == 2) return;
+        const float distance = waypoint_distance(npc, goal);
+        if (distance < 0.0f) return;
+        const float now = server_time();
+        if (!waypoint_stalled(progress_slot(npc), npc, goal, distance, now)) return;
+        auto& guard = clamp_guard(npc);
+        if (now >= guard.suspended_until) ++steering_orbit_suspended;
+        guard.suspended_until = now + 3.0f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+// 1.4.1: leave this step to the game when the waypoint is within reach of the NPC's turning circle.
+bool waypoint_in_turning_circle(const void* npc, const float* goal, float turn_rate) {
+    const float distance = waypoint_distance(npc, goal);
+    if (distance < 0.0f) return false;
+    float speed = 0.0f;
+    __try { speed = goal[9]; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    if (!near_waypoint(distance, speed, turn_rate)) return false;
+    ++steering_near_waypoint;
+    return true;
+}
+
 // Before the original: limit how far the walking direction may be from the body this step.
 // Needs fresh history (< 0.3 s) saying the NPC has no facing target; flying NPCs are skipped.
 // Returns true when it changed the direction.
@@ -236,6 +345,7 @@ bool clamp_move_facing(const void* motor, float* goal) {
         const auto m = static_cast<const unsigned char*>(motor);
         const void* npc = *reinterpret_cast<void* const*>(m + 4);
         if (!npc || *reinterpret_cast<const int*>(reinterpret_cast<const unsigned char*>(goal) + 48) == 2) return false;
+        if (scripted_move(npc)) { ++steering_scripted_skipped; return false; }
         const auto& last = steering_slot(npc);
         const float now = server_time();
         const float age = now - last.time;
@@ -251,6 +361,7 @@ bool clamp_move_facing(const void* motor, float* goal) {
         }
         // The avoidance solver ran this think: its direction was checked against obstacles.
         if (std::fabs(now - guard.solver_time) < 0.001f || now < guard.suspended_until) { ++leg_clamp_skipped; return false; }
+        if (waypoint_in_turning_circle(npc, goal, last.turn_rate)) return false;
         const float x = goal[3], y = goal[4];
         const float length = std::sqrt(x * x + y * y);
         if (!std::isfinite(length) || length < 1e-4f) return false;
@@ -270,6 +381,7 @@ bool clamp_move_facing(const void* motor, float* goal) {
     return false;
 }
 int __fastcall record_move_facing(void* motor, void*, const float* goal) {
+    watch_waypoint_progress(motor, goal);
     const bool clamped = clamp_move_facing(motor, const_cast<float*>(goal));
     const int result = original_move_facing(motor, goal);
     record_facing_state(motor, goal, clamped);
@@ -288,12 +400,17 @@ char __fastcall damp_run_move_solver(void* solver, void*, const float* goal, voi
         const auto bytes = static_cast<const unsigned char*>(solver);
         const void* npc = *reinterpret_cast<void* const*>(bytes + 4);
         if (!npc || *reinterpret_cast<const int*>(reinterpret_cast<const unsigned char*>(goal) + 48) == 2) return solved;
+        if (scripted_move(npc)) { ++steering_scripted_skipped; return solved; }
         const float length = std::sqrt(out[0] * out[0] + out[1] * out[1]);
         if (!std::isfinite(length) || length < 1e-4f) return solved;
         const float wanted = static_cast<float>(std::atan2(out[1], out[0]) * 57.29577951308232);
         const auto& last = steering_slot(npc);
         float allowed = wanted;
         const float now = server_time();
+        if (now < clamp_guard(npc).suspended_until) return solved;
+        float rate = steering_turn_rate;
+        if (last.npc == npc && last.turn_rate > 0.0f && last.turn_rate < rate) rate = last.turn_rate;
+        if (waypoint_in_turning_circle(npc, goal, rate)) return solved;
         if (!damped_steering_yaw(last, npc, goal, now, steering_turn_rate, wanted, allowed, steering_max_leg_angle, steering_follow)) return solved;
         const double radians = allowed / 57.29577951308232;
         out[0] = static_cast<float>(std::cos(radians) * length);
