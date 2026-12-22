@@ -1,6 +1,6 @@
 # Engine Fixes and Tweaks
 
-A [BLSE](https://gitlab.com/bigbannng/bloodlines-script-extender) plugin for *Vampire: The Masquerade – Bloodlines* that fixes bugs in the game's engine and game code, makes startup and loading faster, and adds a few optional tweaks for NPC movement and eyes. It changes no game data (models, maps, scripts or text), so it works alongside content mods.
+A [BLSE](https://github.com/bbnng/bloodlines-script-extender) plugin for *Vampire: The Masquerade – Bloodlines* that fixes bugs in the game's engine and game code, makes startup and loading faster, and adds a few optional tweaks for NPC movement and eyes. It changes no game data (models, maps, scripts or text), so it works alongside content mods.
 
 ## What it covers
 
