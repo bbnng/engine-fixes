@@ -25,6 +25,7 @@
 // The hooks only change random glances, unless keep_authored_glances=0. The normal gaze is untouched.
 
 struct GlanceSettings {
+    bool enabled = true;             // [EyeGlances] enabled=1/0
     bool allow = true;               // glances=0: NPCs keep looking at you, no random glances
     bool keep_authored = true;
     float turn_rate = 0.1f;          // 0 = game value
@@ -127,11 +128,11 @@ bool index_glances_shaped(const void* table, int index) {
 
 double __fastcall shaped_eye_turn_rate(void* table, void*, int index, char glancing) {
     const double rate = original_eye_turn_rate(table, index, glancing);
-    if (!glancing || !(glance.turn_rate > 0.0f) || !index_glances_shaped(table, index)) return rate;
+    if (!glance.enabled || !glancing || !(glance.turn_rate > 0.0f) || !index_glances_shaped(table, index)) return rate;
     return glance.turn_rate;
 }
 int __fastcall shaped_eye_fidget_point(void* table, void*, int index, int step) {
-    if (!index_glances_shaped(table, index)) return original_eye_fidget_point(table, index, step);
+    if (!glance.enabled || !index_glances_shaped(table, index)) return original_eye_fidget_point(table, index, step);
     if (step != 0 || !glance.allow) return -1;  // one glance per sequence (game's random mode); -1 = none
     const int type = pick_glance_direction(glance.weights, glance_random());
     if (!type) return -1;  // every direction has weight 0 ("never look that way"): no glance
@@ -140,7 +141,7 @@ int __fastcall shaped_eye_fidget_point(void* table, void*, int index, int step) 
 }
 int __fastcall shaped_eye_hold(void* table, void*, int index, float* min, float* max) {
     const int result = original_eye_hold(table, index, min, max);
-    if (!index_glances_shaped(table, index)) return result;
+    if (!glance.enabled || !index_glances_shaped(table, index)) return result;
     __try {
         if (min && glance.hold_min > 0.0f) *min = glance.hold_min;
         if (max && glance.hold_max > 0.0f) *max = glance.hold_max;
@@ -149,7 +150,7 @@ int __fastcall shaped_eye_hold(void* table, void*, int index, float* min, float*
     return result;
 }
 int __fastcall shaped_glance_step(void* npc, void*, int argument) {
-    if ((glance.interval_min > 0.0f || glance.interval_max > 0.0f) && npc_glances_shaped(npc)) {
+    if (glance.enabled && (glance.interval_min > 0.0f || glance.interval_max > 0.0f) && npc_glances_shaped(npc)) {
         __try {
             auto fields = reinterpret_cast<float*>(static_cast<unsigned char*>(npc) + 0x6584);
             if (glance.interval_min > 0.0f) fields[0] = glance.interval_min;
@@ -161,7 +162,7 @@ int __fastcall shaped_glance_step(void* npc, void*, int argument) {
 }
 int __fastcall shaped_glance_point(void* npc, void*, int type, float* out) {
     const int result = original_glance_point(npc, type, out);
-    if (!(glance.angle > 0.0f) || glance.angle == 20.0f || !npc_glances_shaped(npc)) return result;
+    if (!glance.enabled || !(glance.angle > 0.0f) || glance.angle == 20.0f || !npc_glances_shaped(npc)) return result;
     __try {
         float pos[3] = {}, dir[3] = {};
         if (game_eye_position(npc, pos, dir)) scale_glance_point(pos, dir, out, glance.angle / 20.0f);
@@ -184,6 +185,7 @@ float glance_number(const char* key, const char* fallback, float low, float high
     return static_cast<float>(value);
 }
 void load_glance_settings() {
+    glance.enabled = glance_number("enabled", "1", 0, 1) != 0.0f;
     glance.allow = glance_number("glances", "1", 0, 1) != 0.0f;
     glance.keep_authored = glance_number("keep_authored_glances", "1", 0, 1) != 0.0f;
     glance.turn_rate = glance_number("turn_rate", "0.1", 0, 1);
@@ -202,7 +204,9 @@ void load_glance_settings() {
 }
 
 void install_eye_glance() {
-    if (glance_number("enabled", "1", 0, 1) == 0.0f) return;
+    load_glance_settings();
+    if (!glance.enabled) return;
+    if (glance_server != 0 && original_eye_turn_rate) return;
     if (!server_profile_supported()) {
         host->log("NPC eye glances disabled: unsupported server profile.");
         return;

@@ -46,7 +46,7 @@
 //    - Falling back to the main view frustum (engine.dll+0xA6CF48) during feeding or when the
 //      viewer is in solid space guarantees the player and victim always render whenever in view.
 
-namespace feeding_fixes {
+namespace feeding_fixes { // needs code_check.h
 
 // --- Pure geometry & animation helpers ---
 
@@ -220,6 +220,14 @@ inline bool is_server_grapple_victim(const void* entity) {
     return resolve_server_ehandle(words[1358]) != nullptr; // m_GrapplePartner (+0x1538) valid
 }
 
+bool live_victim_animation = true;
+bool live_wall_culling = true;
+bool live_visibility_fix = true;
+bool world_installed = false;
+bool screen_victim_installed = false;
+bool screen_wall_installed = false;
+bool screen_vis_installed = false;
+
 inline void clear_server_overlays(void* entity) {
     if (!entity) return;
     // CBaseAnimatingOverlay::m_AnimOverlay: 4 slots at +1844 (0x734), stride 48 bytes.
@@ -236,6 +244,7 @@ inline void clear_server_overlays(void* entity) {
 char __fastcall enter_grapple_state_hook(void* self, void*, void* partner, int role, int type,
                                          int pos, const float* origin, float yaw, char holster) {
     const char ok = orig_enter_grapple(self, partner, role, type, pos, origin, yaw, holster);
+    if (!live_victim_animation) return ok;
     if (ok && self) {
         __try {
             // Stop any active navigation goal so PerformMovement cannot snap the victim back
@@ -252,7 +261,7 @@ char __fastcall enter_grapple_state_hook(void* self, void*, void* partner, int r
 }
 
 int __fastcall perform_movement_hook(void* self, void*, float interval, int enable_movement) {
-    if (self && is_server_grapple_victim(self)) {
+    if (live_victim_animation && self && is_server_grapple_victim(self)) {
         // Victim's position and animation are driven by the grapple; letting CAI_Navigator::Move
         // run overwrites m_nSequence with ACT_WALK / ACT_IDLE.
         return 0;
@@ -261,7 +270,7 @@ int __fastcall perform_movement_hook(void* self, void*, float interval, int enab
 }
 
 int __fastcall set_disposition_hook(void* self, void*, const char* name, int level) {
-    if (!self || !is_server_grapple_victim(self)) {
+    if (!live_victim_animation || !self || !is_server_grapple_victim(self)) {
         return orig_set_disposition(self, name, level);
     }
     // Preserve active grapple sequence/activity across mid-feed disposition changes.
@@ -281,6 +290,7 @@ int __fastcall set_disposition_hook(void* self, void*, const char* name, int lev
 }
 
 int __fastcall set_grapple_activity_hook(void* self, void*, int activity) {
+    if (!live_victim_animation) return orig_set_grapple_activity(self, activity);
     const bool prev_in = in_set_grapple_activity;
     in_set_grapple_activity = true;
     const int res = orig_set_grapple_activity(self, activity);
@@ -311,21 +321,22 @@ int __fastcall set_grapple_activity_hook(void* self, void*, int activity) {
 // LeaveGrappleState clears m_GrappleRole/Partner to -1 before restoring normal animation,
 // so normal grapple exit is unaffected.
 int __fastcall set_activity_hook(void* self, void*, int act, int translated, int seq) {
-    if (self && !in_set_grapple_activity && is_server_grapple_victim(self)) {
+    if (live_victim_animation && self && !in_set_grapple_activity && is_server_grapple_victim(self)) {
         return 0;
     }
     return orig_set_activity(self, act, translated, seq);
 }
 
 int __fastcall reset_sequence_hook(void* self, void*, int seq) {
-    if (self && !in_set_grapple_activity && is_server_grapple_victim(self)) {
+    if (live_victim_animation && self && !in_set_grapple_activity && is_server_grapple_victim(self)) {
         return 0;
     }
     return orig_reset_sequence(self, seq);
 }
 
 void install_world() {
-    if (!enabled("feeding_victim_animation")) return;
+    live_victim_animation = enabled("feeding_victim_animation");
+    if (!live_victim_animation || world_installed) return;
     if (!server_profile_supported()) {
         host->log("Feeding victim animation fix (server) disabled: unsupported server profile.");
         return;
@@ -401,6 +412,7 @@ void install_world() {
         ++installed;
     }
 
+    world_installed = true;
     char msg[160];
     sprintf_s(msg, "Feeding victim animation fix (server): %u/6 hooks installed.", installed);
     host->log(msg);
@@ -428,7 +440,7 @@ StudioGetPoseParamFn studio_get_pose_param = nullptr;
 
 float __fastcall bcc_get_interpolated_cycle_hook(void* self, void*, float cycle, int seq,
                                                  float* pose_params, float playback_rate, float dt) {
-    if (!self || !feed_client || !base_anim_interp_cycle || !anim_seq_duration || !anim_get_seqdesc) {
+    if (!live_victim_animation || !self || !feed_client || !base_anim_interp_cycle || !anim_seq_duration || !anim_get_seqdesc) {
         return orig_bcc_interp_cycle(self, cycle, seq, pose_params, playback_rate, dt);
     }
     __try {
@@ -486,6 +498,10 @@ bool in_feed_world_walk = false;
 
 void __cdecl recursive_world_node_call_hook(void* root_node, unsigned int clip_flags) {
     if (!feed_engine || !orig_recursive_world_node) return;
+    if (!live_wall_culling) {
+        orig_recursive_world_node(root_node, clip_flags);
+        return;
+    }
     auto* feed_active = reinterpret_cast<int*>(feed_engine + 0x1306604);
     const int saved = *feed_active;
     if (saved != 0) {
@@ -502,7 +518,7 @@ void __cdecl recursive_world_node_call_hook(void* root_node, unsigned int clip_f
 }
 
 int __cdecl add_surface_call_hook(int surf_idx) {
-    if (in_feed_world_walk && feed_engine && surf_idx >= 0) {
+    if (live_wall_culling && in_feed_world_walk && feed_engine && surf_idx >= 0) {
         __try {
             const auto world = *reinterpret_cast<const unsigned char* const*>(feed_engine + 0xb42aec);
             if (world) {
@@ -542,7 +558,7 @@ int __cdecl add_surface_call_hook(int surf_idx) {
 }
 
 char __fastcall setup_feeding_model_render_hook(void* view_render, void*, void* entity, unsigned char* skip) {
-    if (!view_render || !skip || !feed_client || !feed_engine) {
+    if (!live_wall_culling || !view_render || !skip || !feed_client || !feed_engine) {
         return orig_setup_feeding_model(view_render, entity, skip);
     }
     const auto* vr_bytes = static_cast<const unsigned char*>(view_render);
@@ -603,7 +619,7 @@ IsBoxVisibleAreaFn orig_is_box_visible_area = nullptr;
 CullBoxFrustumFn engine_cull_box_frustum = nullptr;
 
 int __fastcall is_box_visible_area_hook(void* self, void*, const float* mins, const float* maxs, int area) {
-    if (feed_engine && engine_cull_box_frustum && mins && maxs) {
+    if (live_visibility_fix && feed_engine && engine_cull_box_frustum && mins && maxs) {
         const int feed_active = *reinterpret_cast<const int*>(feed_engine + 0x1306604);
         const unsigned char viewer_in_solid = *reinterpret_cast<const unsigned char*>(feed_engine + 0x1198874);
         if (feed_active != 0 || viewer_in_solid != 0) {
@@ -616,6 +632,24 @@ int __fastcall is_box_visible_area_hook(void* self, void*, const float* mins, co
     return orig_is_box_visible_area(self, mins, maxs, area);
 }
 
+void install_prop_culling() {
+    if (orig_setup_feeding_model) return;
+    const unsigned char exp_ent_cull[] = {0x83,0xec,0x30,0x53,0x55};
+    void* tramp = nullptr;
+    if (host->hook_function(host->context, reinterpret_cast<void*>(feed_client + 0x192aa0),
+            exp_ent_cull, sizeof(exp_ent_cull), reinterpret_cast<void*>(setup_feeding_model_render_hook), &tramp) == BLSE_HOOK_OK) {
+        orig_setup_feeding_model = reinterpret_cast<SetupFeedingModelRenderFn>(tramp);
+        host->log("Feeding prop culling fix (client) enabled: sightline occlusion only.");
+    }
+}
+
+// engine.dll+0x78440 (R_CullBox) is the game's, or its first five bytes jump to a replacement
+// (fast_view), which is then called instead.
+bool cull_box_known(const unsigned char* code) {
+    const unsigned char whole[] = {0x53,0x8b,0x5c,0x24,0x08,0x56,0x8b,0x74,0x24,0x14,0x57};
+    return (code[0] == 0xe9 || std::memcmp(code, whole, 5) == 0) && std::memcmp(code + 5, whole + 5, sizeof(whole) - 5) == 0;
+}
+
 void install_screen() {
     const HMODULE client_mod = GetModuleHandleW(L"client.dll");
     const HMODULE engine_mod = GetModuleHandleW(L"engine.dll");
@@ -625,7 +659,8 @@ void install_screen() {
     feed_engine = engine_ok ? reinterpret_cast<std::uintptr_t>(engine_mod) : 0;
 
     // 1. Client-side grapple animation cycle sync fix (Bug 1a)
-    if (enabled("feeding_victim_animation") && client_ok) {
+    live_victim_animation = enabled("feeding_victim_animation");
+    if (live_victim_animation && !screen_victim_installed && client_ok) {
         const auto cb = reinterpret_cast<const unsigned char*>(feed_client);
         const unsigned char exp_base[] = {0x83,0xec,0x08,0x56,0x8b,0xf1,0x57,0x8b,0x7c,0x24,0x18};
         const unsigned char exp_dur[]  = {0x53,0x55,0x56,0x57,0x8b,0x7c,0x24,0x14,0x8b,0xd9};
@@ -647,6 +682,7 @@ void install_screen() {
             if (host->hook_function(host->context, reinterpret_cast<void*>(feed_client + 0x99e20),
                     exp_hook, sizeof(exp_hook), reinterpret_cast<void*>(bcc_get_interpolated_cycle_hook), &tramp) == BLSE_HOOK_OK) {
                 orig_bcc_interp_cycle = reinterpret_cast<GetInterpCycleFn>(tramp);
+                screen_victim_installed = true;
                 host->log("Feeding victim animation cycle sync fix (client) enabled.");
             } else {
                 host->log("Feeding victim animation cycle sync fix (client) disabled: hook refused.");
@@ -657,7 +693,15 @@ void install_screen() {
     }
 
     // 2. Feeding wall & prop occlusion culling fix (Bug 1b)
-    if (enabled("feeding_wall_culling") && engine_ok) {
+    live_wall_culling = enabled("feeding_wall_culling");
+    if (!screen_wall_installed && engine_ok && orig_recursive_world_node && orig_add_surface &&
+        code_check::goes_to(reinterpret_cast<const void*>(feed_engine + 0x8071c), 0xe8, reinterpret_cast<const void*>(recursive_world_node_call_hook)) &&
+        code_check::goes_to(reinterpret_cast<const void*>(feed_engine + 0x812cf), 0xe8, reinterpret_cast<const void*>(add_surface_call_hook))) {
+        // engine.dll stayed loaded across an engine restart; client.dll is a new one.
+        screen_wall_installed = true;
+        if (live_wall_culling && client_ok) install_prop_culling();
+    }
+    if (live_wall_culling && !screen_wall_installed && engine_ok) {
         const auto eb = reinterpret_cast<const unsigned char*>(feed_engine);
         const unsigned char exp_walk_call[] = {0xe8,0x3f,0x08,0x00,0x00};
         const unsigned char exp_add_call[]  = {0xe8,0x9c,0xe8,0xff,0xff};
@@ -671,6 +715,7 @@ void install_screen() {
             if (host->hook_call(host->context, reinterpret_cast<void*>(feed_engine + 0x812cf),
                                 reinterpret_cast<void*>(add_surface_call_hook), &add_target) == BLSE_HOOK_OK) {
                 orig_add_surface = reinterpret_cast<AddSurfaceFn>(add_target);
+                screen_wall_installed = true;
                 host->log("Feeding wall culling fix (engine) enabled: sightline occlusion only.");
             } else {
                 host->unhook(host->context, reinterpret_cast<void*>(feed_engine + 0x8071c));
@@ -681,27 +726,22 @@ void install_screen() {
             host->log("Feeding wall culling fix (engine) disabled: call bytes differ or hook conflict.");
         }
 
-        if (client_ok) {
-            const unsigned char exp_ent_cull[] = {0x83,0xec,0x30,0x53,0x55};
-            void* tramp = nullptr;
-            if (host->hook_function(host->context, reinterpret_cast<void*>(feed_client + 0x192aa0),
-                    exp_ent_cull, sizeof(exp_ent_cull), reinterpret_cast<void*>(setup_feeding_model_render_hook), &tramp) == BLSE_HOOK_OK) {
-                orig_setup_feeding_model = reinterpret_cast<SetupFeedingModelRenderFn>(tramp);
-                host->log("Feeding prop culling fix (client) enabled: sightline occlusion only.");
-            }
-        }
+        if (client_ok) install_prop_culling();
     }
 
     // 3. Feeding player & NPC invisibility fix (Bug 1c)
-    if (enabled("feeding_visibility_fix") && engine_ok) {
+    live_visibility_fix = enabled("feeding_visibility_fix");
+    if (!screen_vis_installed && engine_ok && orig_is_box_visible_area && engine_cull_box_frustum &&
+        code_check::goes_to(reinterpret_cast<const void*>(feed_engine + 0x1ba50), 0xe9, reinterpret_cast<const void*>(is_box_visible_area_hook)))
+        screen_vis_installed = true; // engine.dll stayed loaded across an engine restart
+    if (live_visibility_fix && !screen_vis_installed && engine_ok) {
         const auto eb = reinterpret_cast<const unsigned char*>(feed_engine);
-        const unsigned char exp_cull_box[] = {0x53,0x8b,0x5c,0x24,0x08,0x56,0x8b,0x74,0x24,0x14,0x57};
         // Full 10-byte signature check includes `call sub_200D5AB0` at +5; only pass the first
         // 5 bytes (`mov eax, [esp+0Ch]; push eax`) to hook_function so the trampoline never copies
         // the PC-relative E8 call without relocation.
         const unsigned char exp_vis_area_sig[] = {0x8b,0x44,0x24,0x0c,0x50,0xe8,0x56,0xa0,0x0b,0x00};
         const unsigned char exp_vis_area_prologue[] = {0x8b,0x44,0x24,0x0c,0x50};
-        if (std::memcmp(eb + 0x78440, exp_cull_box, sizeof(exp_cull_box)) == 0 &&
+        if (cull_box_known(eb + 0x78440) &&
             std::memcmp(eb + 0x1ba50, exp_vis_area_sig, sizeof(exp_vis_area_sig)) == 0) {
             engine_cull_box_frustum = reinterpret_cast<CullBoxFrustumFn>(feed_engine + 0x78440);
             void* tramp = nullptr;
@@ -709,6 +749,7 @@ void install_screen() {
                     exp_vis_area_prologue, sizeof(exp_vis_area_prologue),
                     reinterpret_cast<void*>(is_box_visible_area_hook), &tramp) == BLSE_HOOK_OK) {
                 orig_is_box_visible_area = reinterpret_cast<IsBoxVisibleAreaFn>(tramp);
+                screen_vis_installed = true;
                 host->log("Feeding entity visibility fix (engine) enabled: frustum fallback for solid/portal camera.");
             } else {
                 host->log("Feeding entity visibility fix (engine) disabled: hook refused.");
@@ -723,6 +764,10 @@ void reset_on_restart() {
     feed_server = 0;
     feed_client = 0;
     feed_engine = 0;
+    world_installed = false;
+    screen_victim_installed = false;
+    screen_wall_installed = false;
+    screen_vis_installed = false;
     orig_enter_grapple = nullptr;
     orig_perform_movement = nullptr;
     orig_set_disposition = nullptr;
@@ -737,11 +782,9 @@ void reset_on_restart() {
     anim_get_seqdesc = nullptr;
     anim_get_studiohdr = nullptr;
     studio_get_pose_param = nullptr;
-    orig_recursive_world_node = nullptr;
-    orig_add_surface = nullptr;
     orig_setup_feeding_model = nullptr;
-    orig_is_box_visible_area = nullptr;
-    engine_cull_box_frustum = nullptr;
+    // The originals of the engine.dll hooks stay: with some builds of Vampire.exe engine.dll stays
+    // loaded across an engine restart, and the hooks in it keep calling them.
     in_feed_world_walk = false;
 }
 

@@ -8,12 +8,11 @@
 //
 // The UP12 Vampire.exe loader replaced the old loading-pause.vtm: its "Loading Wait For Enter"
 // rewrites the engine call at engine+0x8e4f3 (native target engine+0x25420, which needs
-// signon state 3/3 and then sets state 4) to Vampire.exe+0x7900. While it waits for
-// Enter/Space/click it holds byte Vampire.exe+0x3f490 at 1 (set at +0x7adf, cleared at
-// +0x7cd0) and calls engine+0x86fe0 plus Vampire.exe's own Sleep(16). The loader byte-checks
+// signon state 3/3 and then sets state 4) to its wait function. While it waits for
+// Enter/Space/click it holds a byte of its own at 1 (moved_code.h finds it) and calls engine+0x86fe0 plus Vampire.exe's own Sleep(16). The loader byte-checks
 // engine 0x25420/0x25430/0x86fe0/0x1b800 when client.dll loads, so none of those, nor the
 // call site, is hooked here. Instead a passive sampler thread reads the two engine signon
-// words and that loader byte (the three loader instructions that use it verified).
+// words and that loader byte.
 namespace loading {
 using Tick=std::uint64_t;
 enum MetricId { transition, map_load, extract, spawn, server_init, server_save, shutdown,
@@ -57,7 +56,7 @@ Tick frequency=0,process_age_ms=0,install_ticks=0;
 bool attempted=false,enabled_probe=false,active=false,late_fs=false,late_mat=false,late_server=false,late_client=false;
 bool menu_visible=false,reporting=false,task_queued=false,restarted=false;
 DWORD main_thread=0;
-std::uintptr_t engine_base=0,exe_base=0,fs_base=0,material_base=0;
+std::uintptr_t engine_base=0,fs_base=0,material_base=0;
 struct UiTail { unsigned id=0; Tick start=0,ready=0,closed=0; bool pending=false; } ui;
 std::uint64_t subscriptions[8]={}; unsigned subscription_count=0;
 #ifdef ENGINE_FIXES_LOADING_TEST
@@ -85,7 +84,7 @@ namespace sampler {
 enum Bits : LONG { ready_bit=1, active_bit=2, wait_begin_bit=4, wait_end_bit=8, low_bit=16 };
 const volatile int* signon=nullptr;          // engine+0x1dbe50 (3 = signed on, 4 = active)
 const volatile int* client_state=nullptr;    // engine+0x20b658 (3 = signed on)
-const volatile unsigned char* wait_flag=nullptr; // Vampire.exe+0x3f490 (verified loader only)
+const volatile unsigned char* wait_flag=nullptr; // the patch loader's "waiting for Enter" byte
 volatile LONG armed=0,result_id=0,mask=0,stop_requested=0;
 volatile LONGLONG ready=0,active_tick=0,wait_begin=0,wait_end=0,max_gap=0,samples=0;
 LONG local_id=0; Tick last=0;
@@ -411,33 +410,29 @@ bool native_active() {
     __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-// --- loader wait identification (UP12 Vampire.exe, read-only; found by its code, not its hash) ---
+// --- loader wait identification (UP12 Vampire.exe, read-only; found by its code, see moved_code.h) ---
 void absolute(unsigned char* out,std::uintptr_t value) { std::memcpy(out,&value,4); }
 bool same_bytes(std::uintptr_t at,const unsigned char* bytes,size_t size) {
     __try { return !std::memcmp(reinterpret_cast<const void*>(at),bytes,size); }
     __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-// mov al,[flag_armed]; sub esp,5Ch / mov byte [flag_wait],1 / mov byte [flag_wait],0
-bool loader_layout(std::uintptr_t base) {
-    unsigned char entry[]={0xa0,0,0,0,0,0x83,0xec,0x5c}; absolute(entry+1,base+0x3f491);
-    unsigned char set[]={0xc6,0x05,0,0,0,0,0x01}; absolute(set+2,base+0x3f490);
-    unsigned char clear[]={0xc6,0x05,0,0,0,0,0x00}; absolute(clear+2,base+0x3f490);
-    return same_bytes(base+0x7900,entry,sizeof entry) && same_bytes(base+0x7adf,set,sizeof set) && same_bytes(base+0x7cd0,clear,sizeof clear);
-}
-// Armed: the loader set its installed byte and the engine call site jumps to its wait function.
-bool loader_armed(std::uintptr_t exe,std::uintptr_t engine) {
+moved_code::Wait loader_wait;
+// Armed: the loader set its installed byte and the engine call site calls its wait function, whose
+// start is a short way before the place that sets the waiting byte.
+bool loader_armed(const moved_code::Wait& wait,std::uintptr_t engine) {
     __try {
-        if (!exe || !engine || !*reinterpret_cast<const unsigned char*>(exe+0x3f491)) return false;
-        const auto site=reinterpret_cast<const unsigned char*>(engine+0x8e4f3);
-        std::int32_t displacement; std::memcpy(&displacement,site+1,4);
-        return site[0]==0xe8 && reinterpret_cast<std::uintptr_t>(site+5)+displacement==exe+0x7900;
+        if (!wait.installed || !engine || !*reinterpret_cast<const unsigned char*>(wait.installed)) return false;
+        const auto site=engine+0x8e4f3;
+        if (*reinterpret_cast<const unsigned char*>(site)!=0xe8) return false;
+        const auto target=moved_code::relative_target(site+1);
+        return target<wait.set && wait.set-target<0x400;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool legacy_pause=false;
 LoaderWait loader_state() {
     if (legacy_pause) return wait_legacy;
     if (!sampler::wait_flag || !sampler::thread) return wait_unavailable;
-    return loader_armed(exe_base,engine_base)?wait_armed:wait_off;
+    return loader_armed(loader_wait,engine_base)?wait_armed:wait_off;
 }
 
 void log_session(const Session& s) {
@@ -673,9 +668,11 @@ void BLSE_CALL on_level_init(const char*,const void* data,size_t size,void*) {
 void BLSE_CALL on_game_frame(const char*,const void* data,size_t size,void*) {
     if (!active || !collecting() || !current.level || depth || current.first_sim || size!=1 || !data || *static_cast<const char*>(data)!='1') return;
     // Frames used to settle physics inside a load are excluded (depth); completion needs the
-    // sampled signon/active endpoint or the native active state.
+    // sampled signon/active endpoint or the native active state. The world process of a split game
+    // has no client to reach those: there the first frame of the loaded level ends the load.
     refresh_endpoints();
-    if (current.endpoints.ready || current.endpoints.active || native_active()) current.first_sim=clock_now();
+    if (current.endpoints.ready || current.endpoints.active || native_active() ||
+        (current.kind!=startup && split_role()==BLSE_SPLIT_WORLD)) current.first_sim=clock_now();
 }
 void BLSE_CALL on_menu(const char* topic,const void* data,size_t size,void*) {
     if (!event_thread()) return;
@@ -741,12 +738,12 @@ bool api_ready() {
 void identify_loader() {
     legacy_pause=GetModuleHandleW(L"loading-pause.vtm")!=nullptr;
     if (legacy_pause) { host->log("Loading probe: legacy loading-pause.vtm present; its wait is not separated (first_sim may include it)."); return; }
-    auto exe=GetModuleHandleW(nullptr);
-    if (!loader_layout(reinterpret_cast<std::uintptr_t>(exe))) {
-        host->log("Loading probe: Vampire.exe is not the verified UP12 loader; any loader wait is not separated."); return;
+    moved_code::Image image;
+    if (!moved_code::read_image(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)),image) || !moved_code::find_wait(image.code,image.code_end,loader_wait)) {
+        loader_wait={};
+        host->log("Loading probe: Vampire.exe has no \"Loading Wait For Enter\" this plugin knows; a wait is counted as loading time."); return;
     }
-    exe_base=reinterpret_cast<std::uintptr_t>(exe);
-    sampler::wait_flag=reinterpret_cast<const volatile unsigned char*>(exe_base+0x3f490);
+    sampler::wait_flag=reinterpret_cast<const volatile unsigned char*>(loader_wait.waiting);
 }
 // Installs once per process at BLSE_PluginLoad (before engine client init), after the plugin's
 // own registration succeeded. Missing setting: nothing is done and nothing is logged.

@@ -11,7 +11,8 @@
 // other error and unsupported shapes run the unchanged native _stat. No answer is cached.
 // LastError can differ for traversable but non-listable directories; see the documented limit.
 // UP's hook only adds failures (blocklist), so it cannot turn a non-existent path into a success;
-// the FS import slot and UP's own import are checked on every call. FS bodies must be native, or
+// the FS import slot and UP's own import are checked on every call. UP's hook is found through that
+// slot (moved_code.h), so a new UP release may move it. FS bodies must be native, or
 // native plus UP12's startup "Fix Paths" edit (two dedupe separator bytes); anything else refuses and
 // logs the differing bytes.
 // [Loading] loose_stat_fast=1, requires loading_trace=1; an engine restart stops it.
@@ -23,13 +24,12 @@ using Stat=Raw(__cdecl*)(const char*,void*); // int __cdecl _stat(path,buffer); 
 using CrtError=int*(__cdecl*)();
 constexpr unsigned isdir_rva=0x3a20,isdir_site=0x3ad1,dedupe_rva=0x3f00,dedupe_site=0x4049,stat_rva=0xe269;
 constexpr unsigned errno_rva=0x10937,doserrno_rva=0x10940,fs_find_slot=0x1d034;
-constexpr unsigned up_find_rva=0x9260,up_find_slot=0x2107c;
 constexpr std::size_t max_name=128;
 enum Site { isdir, dedupe };
 Stat originals[2]={};
-std::uintptr_t fs=0,exe=0,kernel_find=0;
+std::uintptr_t fs=0,exe=0,kernel_find=0,up_find=0,up_import=0; // up_*: UP's hook and the import it calls
 unsigned char up_expected[sizeof up_find_body]={};
-bool attempted=false,resolved=false,installed=false,gone=false,busy=false,up_known=false,task_queued=false;
+bool attempted=false,resolved=false,installed=false,live_enabled=true,gone=false,busy=false,up_known=false,task_queued=false,waiting=false; // waiting: for the first load
 std::uint64_t restart_subscription=0;
 
 struct Record {
@@ -68,8 +68,8 @@ bool chain_ok() {
     __try {
         const auto slot=*reinterpret_cast<const volatile std::uintptr_t*>(fs+fs_find_slot);
         if(slot==kernel_find) return true;
-        return up_known && slot==exe+up_find_rva && *reinterpret_cast<const volatile std::uintptr_t*>(exe+up_find_slot)==kernel_find &&
-            !std::memcmp(reinterpret_cast<const void*>(exe+up_find_rva),up_expected,sizeof up_expected);
+        return up_known && slot==up_find && *reinterpret_cast<const volatile std::uintptr_t*>(up_import)==kernel_find &&
+            !std::memcmp(reinterpret_cast<const void*>(up_find),up_expected,sizeof up_expected);
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool reserved(const char* base,std::size_t n) {
@@ -107,7 +107,7 @@ bool plain(const char* path) {
     return !reserved(name,dot);
 }
 bool live() {
-    return GetCurrentThreadId()==main_thread && installed && !gone && !busy && collecting() &&
+    return GetCurrentThreadId()==main_thread && installed && live_enabled && !gone && !busy && collecting() &&
         current.kind!=startup && !current.first_sim;
 }
 struct Busy { Busy(){busy=true;} ~Busy(){busy=false;} };
@@ -193,9 +193,22 @@ Layout fs_layout(std::uintptr_t base,char* why=nullptr,std::size_t why_size=0) {
         !region("doserrno",base,doserrno_rva,doserrno_body,sizeof doserrno_body,why,why_size)) return refused;
     return layout;
 }
-bool up_layout(std::uintptr_t executable) {
-    relocated(up_expected,up_find_body,sizeof up_find_body,up_find_fixups,_countof(up_find_fixups),static_cast<std::uint32_t>(executable-0x400000u));
-    return same_bytes(executable+up_find_rva,up_expected,sizeof up_expected);
+// `found` (what FS's import slot holds) is UP's blocklist hook, wherever this Vampire.exe has it:
+// same instructions, its variables inside the program, its imports the real FindFirstFileA and
+// SetLastError. Keeps a copy of it for chain_ok.
+bool up_layout(std::uintptr_t executable,std::uintptr_t found) {
+    __try {
+        moved_code::Image image;
+        if(!moved_code::read_image(executable,image) || !image.in_code(found,sizeof up_find_body) ||
+           !moved_code::same_code(found,up_find_body,sizeof up_find_body,up_find_open,_countof(up_find_open))) return false;
+        const auto operand=[&](unsigned at) { return static_cast<std::uintptr_t>(moved_code::dword(found+at)); };
+        const auto set_error=reinterpret_cast<std::uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"SetLastError"));
+        for(unsigned at:{up_full_path,up_count,up_table,up_import_call,up_set_error}) if(!image.holds(operand(at))) return false;
+        if(operand(up_count)!=operand(up_count_again) || !image.in_code(moved_code::relative_target(found+up_compare)) ||
+           moved_code::dword(operand(up_import_call))!=kernel_find || !set_error || moved_code::dword(operand(up_set_error))!=set_error) return false;
+        up_find=found; up_import=operand(up_import_call);
+        return live_copy(found,up_expected,sizeof up_expected);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 void BLSE_CALL restarted(const char*,const void*,size_t,void*) {
     if(GetCurrentThreadId()!=main_thread) return;
@@ -218,8 +231,14 @@ void install_at(std::uintptr_t filesystem,std::uintptr_t executable) {
     const auto kernel=GetModuleHandleW(L"kernel32.dll");
     kernel_find=reinterpret_cast<std::uintptr_t>(kernel?GetProcAddress(kernel,"FindFirstFileA"):nullptr);
     if(!kernel_find) { host->log("Loading loose_stat disabled: FindFirstFileA export unavailable."); return; }
-    fs=filesystem; exe=executable; up_known=executable && up_layout(executable);
-    if(!chain_ok()) { host->log("Loading loose_stat off: another mod already handles FileSystem_Stdio's file searches (FindFirstFileA), or this game build differs. The game's own file checks are used; nothing is wrong."); return; }
+    fs=filesystem; exe=executable;
+    const auto found=moved_code::dword(fs+fs_find_slot);
+    up_known=executable && up_layout(executable,found);
+    if(!chain_ok()) {
+        char owner[64],line[256]; owner_name(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(found)),owner,sizeof owner);
+        sprintf_s(line,"Loading loose_stat off: FileSystem_Stdio's file searches go through %s in a way it does not know. The game's own file checks are used; nothing is wrong.",owner);
+        host->log(line); return;
+    }
     restart_subscription=host->subscribe(host->context,BLSE_MSG_ENGINE_RESTART,restarted,nullptr);
     if(!restart_subscription) { host->log("Loading loose_stat disabled: restart not followed."); return; }
     void* const sites[2]={reinterpret_cast<void*>(fs+isdir_site),reinterpret_cast<void*>(fs+dedupe_site)};
@@ -247,7 +266,8 @@ void BLSE_CALL first_load(const char*,const void*,size_t,void*) {
 }
 void install() {
     if(attempted) return; attempted=true;
-    if(!configured()) return;
+    live_enabled=configured();
+    if(!live_enabled) return;
     if(!enabled_probe || !api_ready() || !BLSE_HOST_HAS(host,hook_call) || !host->hook_call || !BLSE_HOST_HAS(host,unhook) || !host->unhook) {
         host->log("Loading loose_stat disabled: requires loading_trace=1 and supported probe/API."); return;
     }
@@ -256,7 +276,17 @@ void install() {
     if(!host->subscribe(host->context,BLSE_MSG_LEVEL_CHANGE,first_load,nullptr)) {
         host->unsubscribe(host->context,before); host->log("Loading loose_stat disabled: level-change subscription failed."); return;
     }
+    waiting=true;
     host->log("Loading loose_stat pending: installing at the first save/area load.");
+}
+void reload() {
+    if(gone) return;
+    const bool before=live_enabled;
+    live_enabled=configured();
+    if(live_enabled && !before && !installed && !resolved && !waiting) { // not again at every change
+        attempted=false;
+        install();
+    }
 }
 } }
 #endif

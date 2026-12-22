@@ -13,12 +13,18 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <intrin.h>
+#include <new>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include "model_name_cache.h"
+#include "moved_code.h"
 #include "build_check.h"
+#include "code_check.h"
 #pragma comment(lib, "bcrypt.lib")
 
-BLSE_PLUGIN_INFO("engine_fixes", "1.4.1", "Engine Fixes and Tweaks", "Engine and game-code bug fixes for Bloodlines, faster startup and loading, plus optional tweaks", "0.6.1", nullptr);
+BLSE_PLUGIN_INFO("engine_fixes", "1.5", "Engine Fixes and Tweaks", "Engine and game-code bug fixes for Bloodlines, faster startup and loading, plus optional tweaks", "0.6.1", nullptr);
 
 namespace {
 const BLSE_HostAPI* host;
@@ -190,6 +196,8 @@ std::uintptr_t client;
 // --- NPC idle pool: NPCs must not pick the player's pc_idles animations ---
 using CollectSequences = int (__cdecl*)(const void*, int, int*, int*, int, int, int, int);
 CollectSequences original_collect;
+bool live_npc_idle_pool = true;
+bool npc_idle_pool_installed = false;
 bool exclude_player_idle(const void* model, int activity, int is_npc) {
     if (!model || !(is_npc & 0xff) || activity != 1) return false;
     const auto words = static_cast<const std::uint32_t*>(model);
@@ -202,10 +210,11 @@ bool exclude_player_idle(const void* model, int activity, int is_npc) {
 }
 int __cdecl collect_npc_sequences(const void* model, int activity, int* sequences, int* weights,
                                   int offset, int is_player, int is_npc, int skill) {
-    if (exclude_player_idle(model, activity, is_npc)) return 0;
+    if (live_npc_idle_pool && exclude_player_idle(model, activity, is_npc)) return 0;
     return original_collect(model, activity, sequences, weights, offset, is_player, is_npc, skill);
 }
 void install_npc_idle_pool() {
+    if (npc_idle_pool_installed) return;
     if (!server_profile_supported()) { host->log("NPC idle pool fix disabled: unsupported server profile."); return; }
     const auto module = GetModuleHandleW(L"vampire.dll");
     if (!module) return;
@@ -216,6 +225,7 @@ void install_npc_idle_pool() {
         host->log("NPC idle pool fix disabled: byte check or hook conflict."); return;
     }
     original_collect = reinterpret_cast<CollectSequences>(trampoline);
+    npc_idle_pool_installed = true;
     host->log("NPC idle pool fix enabled.");
 }
 
@@ -224,6 +234,8 @@ void install_npc_idle_pool() {
 // fields itself, so the offsets below stay inside the object.
 using SetActivitySequence = int (__thiscall*)(void*, int, int, int, int);
 SetActivitySequence original_activity_sequence;
+bool live_walk_phase = true;
+bool walk_phase_installed = false;
 struct WalkPhase {
     void* entity = nullptr;
     float time = 0, cycle = 0, event_check = 0;
@@ -265,11 +277,13 @@ int transition_at(void* self, int activity, int sequence, int translated, int we
     return result;
 }
 int __fastcall activity_sequence(void* self, void*, int activity, int sequence, int translated, int weapon) {
+    if (!live_walk_phase) return original_activity_sequence(self, activity, sequence, translated, weapon);
     const auto globals = *reinterpret_cast<const unsigned char**>(server_base + 0x70b228);
     const float time = *reinterpret_cast<const float*>(globals + 12);
     return transition_at(self, activity, sequence, translated, weapon, time);
 }
 void install_walk_phase() {
+    if (walk_phase_installed) return;
     if (!server_profile_supported()) { host->log("Walk phase fix disabled: unsupported server profile."); return; }
     const auto module = GetModuleHandleW(L"vampire.dll");
     if (!module) return;
@@ -282,13 +296,17 @@ void install_walk_phase() {
         return;
     }
     original_activity_sequence = reinterpret_cast<SetActivitySequence>(trampoline);
+    walk_phase_installed = true;
     host->log("Same-tick walk phase preservation enabled.");
 }
 
 // --- Idle sequence consistency: idle reselection must also update the ideal sequence ---
 using ResetSequence = int (__thiscall*)(void*, int);
 ResetSequence original_idle_reset;
+bool live_idle_consistency = true;
+bool idle_consistency_installed = false;
 int __fastcall reset_idle_consistently(void* self, void*, int sequence) {
+    if (!live_idle_consistency) return original_idle_reset(self, sequence);
     auto words = static_cast<int*>(self);
     const int old_ideal = words[5939];
     const bool idle = words[1019] == 1 && words[1020] == 1 && words[444] == old_ideal;
@@ -299,6 +317,7 @@ int __fastcall reset_idle_consistently(void* self, void*, int sequence) {
     return result;
 }
 void install_idle_consistency() {
+    if (idle_consistency_installed) return;
     if (!server_profile_supported()) { host->log("Idle sequence consistency fix disabled: unsupported server profile."); return; }
     const auto module = GetModuleHandleW(L"vampire.dll");
     if (!module) return;
@@ -310,6 +329,7 @@ void install_idle_consistency() {
         host->log("Idle sequence consistency fix disabled: hook refused."); return;
     }
     original_idle_reset = reinterpret_cast<ResetSequence>(target);
+    idle_consistency_installed = true;
     host->log("Idle sequence consistency fix enabled.");
 }
 
@@ -341,7 +361,13 @@ bool verify_client_npc_class(const unsigned char* base) {
         return false;
     }
 }
+bool pose_build_installed = false;
 void install_pose_interpolation() {
+    pose_interpolation_ms = setting_number("npc_pose_interpolation_ms", "100", 10.0f, 500.0f);
+    if (pose_build_installed) {
+        pose_interpolation = true;
+        return;
+    }
     const auto module = GetModuleHandleW(L"client.dll");
     const auto server = GetModuleHandleW(L"vampire.dll");
     if (!module || !supported(module) || !server_profile_supported() || !server) {
@@ -369,7 +395,7 @@ void install_pose_interpolation() {
     }
     original_pose_build = reinterpret_cast<PoseBuild>(trampoline);
     server_base = reinterpret_cast<std::uintptr_t>(server);
-    pose_interpolation_ms = setting_number("npc_pose_interpolation_ms", "100", 10.0f, 500.0f);
+    pose_build_installed = true;
     pose_interpolation = true;
     host->log("NPC pose interpolation enabled.");
 }
@@ -380,9 +406,13 @@ void install_pose_interpolation() {
 // right after alpha is computed in ST(0); clamps it to [0,1]. NaN passes through unchanged.
 // Flags and EAX are preserved because the displaced FLD changes neither.
 void* original_eye_blend;
+unsigned char live_eye_blend = 1;
+bool eye_blend_installed = false;
 __declspec(naked) void eye_blend_clamp() {
     __asm {
         pushfd
+        cmp byte ptr [live_eye_blend], 0
+        je eye_bypass
         push eax
         fld1
         fcom st(1)
@@ -406,9 +436,13 @@ __declspec(naked) void eye_blend_clamp() {
         pop eax
         popfd
         jmp dword ptr [original_eye_blend]
+    eye_bypass:
+        popfd
+        jmp dword ptr [original_eye_blend]
     }
 }
 bool install_eye_blend() {
+    if (eye_blend_installed) return true;
     const auto module = GetModuleHandleW(L"client.dll");
     if (!module || !supported(module)) {
         host->log("Eye target interpolation fix disabled: unsupported or unavailable client.dll.");
@@ -430,6 +464,7 @@ bool install_eye_blend() {
         host->log("Eye target interpolation fix disabled: byte check or hook conflict.");
         return false;
     }
+    eye_blend_installed = true;
     host->log("Eye target interpolation fix enabled.");
     return true;
 }
@@ -440,8 +475,16 @@ using Cleanup = int (__thiscall*)(void*);
 Think original_think;
 Cleanup cleanup;
 #include "presence_halo.inl"
+#include "unseen_particles.inl"
+bool clean_orphans = true; // [Fixes] orphan_particles
+bool particle_cleanup_installed = false;
 unsigned int __fastcall particle_think(void* self, void*) {
     auto words = static_cast<std::uint32_t*>(self);
+    if (unseen_particles::skip(words, GetTickCount())) {
+        if (unseen_particles::skipped == 1) host->log("Unseen effects: a rain, fire or other box out of sight now stands still.");
+        return 0;
+    }
+    if (!clean_orphans) return original_think(self);
     const bool dead_presence = presence_dead_vampire(words);
     bool orphan = false;
     if (words[283]) {
@@ -492,6 +535,12 @@ bool install_particle_cleanup() {
         return false;
     }
     original_think = reinterpret_cast<Think>(trampoline);
+    particle_cleanup_installed = true;
+    unseen_particles::forget();
+    unseen_particles::on = enabled("pause_unseen_particles", "1");
+    if (unseen_particles::on) host->log("Unseen effects: rain, fire and other boxes out of sight stand still.");
+    clean_orphans = enabled("orphan_particles");
+    if (!clean_orphans) return true;
     if (split_screen_only()) host->log("Presence halo death cleanup: not in a split game (it reads the world's entities, in the other process).");
     else install_presence_lifetime();
     host->log("Orphan particle fix enabled.");
@@ -499,24 +548,26 @@ bool install_particle_cleanup() {
 }
 
 // --- NPC move_yaw blend: the game ships with debug_npc_move_yaw_snap on ---
-bool apply_move_yaw_blend() {
+bool live_move_yaw_blend = true;
+bool apply_move_yaw_blend(bool enable = true) {
     if (!BLSE_HOST_HAS(host, cvar_set) || !host->cvar_get || !host->cvar_set) return false;
     char before[64] = {}, after[64] = {};
     size_t size = 0;
     if (!host->cvar_get(host->context, "debug_npc_move_yaw_snap", before, sizeof before, &size) || size >= sizeof before) return false;
-    if (!host->cvar_set(host->context, "debug_npc_move_yaw_snap", "0")) return false;
+    const char* wanted = enable ? "0" : "1";
+    if (!host->cvar_set(host->context, "debug_npc_move_yaw_snap", wanted)) return false;
     if (!host->cvar_get(host->context, "debug_npc_move_yaw_snap", after, sizeof after, &size) || size >= sizeof after) return false;
     char* end = nullptr;
     const double number = std::strtod(after, &end);
-    return end != after && end && !*end && number == 0.0;
+    return end != after && end && !*end && number == (enable ? 0.0 : 1.0);
 }
 void BLSE_CALL refresh_move_yaw(const char*, const void*, size_t, void*) {
-    if (!apply_move_yaw_blend()) host->log("NPC move_yaw blend: CVar unavailable or change not verified.");
+    if (!apply_move_yaw_blend(live_move_yaw_blend)) host->log("NPC move_yaw blend: CVar unavailable or change not verified.");
 }
 void install_move_yaw_blend() {
     const auto module = GetModuleHandleW(L"client.dll");
     if (!module || !supported(module)) { host->log("NPC move_yaw blend disabled: unsupported client build."); return; }
-    if (!apply_move_yaw_blend()) { host->log("NPC move_yaw blend disabled: CVar unavailable or change not verified."); return; }
+    if (!apply_move_yaw_blend(live_move_yaw_blend)) { host->log("NPC move_yaw blend disabled: CVar unavailable or change not verified."); return; }
     // Reapply on lifecycle changes only, not every frame. Subscribed once: installing again after
     // an engine restart must not add a second pair.
     static bool subscribed = false;
@@ -529,9 +580,11 @@ void install_move_yaw_blend() {
             host->log("NPC move_yaw blend: lifecycle subscription failed; initial change only.");
         }
     }
-    host->log("NPC move_yaw blend enabled (debug_npc_move_yaw_snap 0).");
+    host->log(live_move_yaw_blend ? "NPC move_yaw blend enabled (debug_npc_move_yaw_snap 0)."
+                                  : "NPC move_yaw blend disabled (debug_npc_move_yaw_snap 1).");
 }
 
+void forget_drawn_level(); // what attached_parts and perf_render remember about the level
 // Per-NPC state is keyed by object address or entity index. A new map reuses both, so clear it.
 void BLSE_CALL reset_npc_state(const char*, const void*, size_t, void*) {
     for (auto& s : walk_phases) s = {};
@@ -540,6 +593,8 @@ void BLSE_CALL reset_npc_state(const char*, const void*, size_t, void*) {
     for (auto& s : waypoint_progress) s = {};
     for (auto& s : move_yaw_states) s = {};
     for (auto& s : pose_blends) s = {};
+    unseen_particles::forget();
+    forget_drawn_level();
 }
 
 #include "loading_probe.inl"
@@ -551,11 +606,145 @@ void BLSE_CALL reset_npc_state(const char*, const void*, size_t, void*) {
 #include "loading_sound_precache.inl"
 #include "knox_eyes.inl"
 #include "water_clip_plane.inl"
+#include "model_materials.inl"
+#include "attached_parts.inl"
 #include "perf_math.inl"
 #include "perf_runtime.inl"
+#include "perf_render.inl"
 #include "dsp_audio.inl"
+#include "mcm_message.h"
+void forget_drawn_level() {
+    attached_parts::forget();
+    perf_render::trace_memory.forget(); // its answers name the level's entity
+}
 std::uint64_t startup_subscription = 0;
 bool shutdown_subscribed = false;
+bool fixes_started = false;
+bool water_tried = false, dsp_tried = false; // since the last start of the engine
+
+void reload_live_settings(const char* changed_section = nullptr, const char* changed_key = nullptr, const char* changed_val = nullptr) {
+    if (!host || !fixes_started) return;
+    const int role = split_role();
+    const bool world = !split_screen_only();
+    const bool screen = role != BLSE_SPLIT_WORLD;
+
+    if (screen) {
+        const bool orphans = enabled("orphan_particles"), unseen = enabled("pause_unseen_particles", "1");
+        if (particle_cleanup_installed) { clean_orphans = orphans; unseen_particles::on = unseen; }
+        else if (orphans || unseen) install_particle_cleanup();
+        attached_parts::on = enabled("attached_parts", "1");
+        if (attached_parts::on && !attached_parts::installed) attached_parts::install();
+
+        live_eye_blend = enabled("eye_target_interpolation") ? 1 : 0;
+        if (live_eye_blend && !eye_blend_installed) install_eye_blend();
+
+        const bool want_yaw_blend = enabled("npc_move_yaw_blend");
+        if (want_yaw_blend != live_move_yaw_blend) {
+            live_move_yaw_blend = want_yaw_blend;
+            install_move_yaw_blend();
+        }
+
+        const bool want_pose = enabled("npc_pose_interpolation");
+        pose_interpolation_ms = setting_number("npc_pose_interpolation_ms", "100", 10.0f, 500.0f);
+        if (want_pose) {
+            if (!pose_build_installed) install_pose_interpolation();
+            else pose_interpolation = true;
+        } else {
+            pose_interpolation = false;
+            for (auto& s : pose_blends) s = {};
+        }
+
+        perf_runtime::g_live_npc_anim_time_fix = enabled("npc_anim_time_fix", "1");
+        if (perf_runtime::g_live_npc_anim_time_fix && !perf_runtime::g_npc_anim_time_installed) {
+            perf_runtime::install_npc_anim_time_fix(GetModuleHandleW(L"client.dll"));
+        }
+
+        live_posture_blend = enabled("npc_posture_blend");
+        posture_blend_seated = setting_number("npc_posture_blend_seated", "0.75", 0.2f, 2.0f);
+        posture_blend_low = setting_number("npc_posture_blend_low", "0.85", 0.2f, 2.0f);
+        posture_blend_lying = setting_number("npc_posture_blend_lying", "1.00", 0.2f, 2.5f);
+        if (live_posture_blend && !posture_blend_installed) install_posture_blend();
+
+        feeding_fixes::install_screen();
+
+        water_clip_plane::live_enabled = enabled("water_clip_plane");
+        if (water_clip_plane::live_enabled && !water_tried) { water_tried = true; water_clip_plane::install(); }
+
+        dsp_audio::live_enabled = enabled("dsp_spatial_fix");
+        if (dsp_audio::live_enabled && !dsp_tried) { dsp_tried = true; dsp_audio::install(); }
+
+        knox_eyes::install();
+    }
+
+    if (world) {
+        live_idle_consistency = enabled("idle_sequence_consistency");
+        if (live_idle_consistency && !idle_consistency_installed) install_idle_consistency();
+
+        live_walk_phase = enabled("same_tick_walk_phase");
+        if (!live_walk_phase) {
+            for (auto& s : walk_phases) s = {};
+        } else if (!walk_phase_installed) {
+            install_walk_phase();
+        }
+
+        live_npc_idle_pool = enabled("npc_idle_pool");
+        if (live_npc_idle_pool && !npc_idle_pool_installed) install_npc_idle_pool();
+
+        live_steering_damping = enabled("npc_steering_damping");
+        steering_turn_rate = setting_number("npc_steering_turn_rate", "360", 30.0f, 3600.0f);
+        steering_max_leg_angle = setting_number("npc_steering_max_leg_angle", "30", 0.0f, 180.0f);
+        steering_follow = setting_number("npc_steering_follow", "0.4", 0.05f, 1.0f);
+        if (!live_steering_damping) {
+            for (auto& s : steering_states) s = {};
+            for (auto& s : clamp_guards) s = {};
+            for (auto& s : waypoint_progress) s = {};
+        } else if (!steering_damping_installed) {
+            install_steering_damping();
+        }
+
+        live_move_yaw_smoothing = enabled("npc_move_yaw_smoothing");
+        move_yaw_rate = setting_number("npc_move_yaw_rate", "360", 30.0f, 3600.0f);
+        walk_max_move_yaw = setting_number("npc_walk_max_move_yaw", "10", 0.0f, 180.0f);
+        walk_move_yaw_rate = setting_number("npc_walk_move_yaw_rate", "120", 15.0f, 3600.0f);
+        if (!live_move_yaw_smoothing) {
+            for (auto& s : move_yaw_states) s = {};
+        } else if (!move_yaw_smoothing_installed) {
+            install_move_yaw_smoothing();
+        }
+
+        feeding_fixes::install_world();
+        install_eye_glance();
+    }
+
+    // Loading optimizations (apply on the next map/save load)
+    loading::signon::reload();
+    loading::sound_tables::reload();
+    loading::sound_precache::reload();
+    loading::loose_stat::reload();
+    loading::model_names::reload();
+
+    if (changed_section && changed_key && changed_val) {
+        char msg[256];
+        sprintf_s(msg, mcm_message::needs_restart(changed_section, changed_key) ? "Engine Fixes: [%s] %s = %s is used from the next start of the game."
+                                                                                : "Engine Fixes: live reload applied [%s] %s = %s.",
+                  changed_section, changed_key, changed_val);
+        host->log(msg);
+    } else {
+        host->log("Engine Fixes: live settings reloaded from engine_fixes.ini.");
+    }
+}
+
+void BLSE_CALL on_mcm_changed(const char*, const void* payload, size_t size, void*) {
+    // GiltUI's mod menu sends this after writing the ini, in both processes of a split game.
+    mcm_message::Change c;
+    if (!mcm_message::read(payload, size, c) || _stricmp(c.mod, "engine_fixes") != 0) return;
+    reload_live_settings(c.section[0] ? c.section : nullptr, c.key[0] ? c.key : nullptr, c.value[0] ? c.value : nullptr);
+}
+
+void BLSE_CALL cmd_ef_reload(int, const char* const*, const char*, void*) {
+    reload_live_settings();
+}
+
 void BLSE_CALL start_when_ready(const char*, const void*, size_t, void*) {
     // Process split: the world's process has no client.dll (its first game frame is the moment); the
     // window's process, while it shows the world process's level, has no world.
@@ -569,27 +758,46 @@ void BLSE_CALL start_when_ready(const char*, const void*, size_t, void*) {
         host->log(world && screen ? "Memory Expansion's process split: not connected, all fixes here."
                   : world ? "Memory Expansion's process split: the world's process: its fixes here (vampire.dll); the client's in the game window's process."
                           : "Memory Expansion's process split: the game window's process: its fixes here (client.dll); the world's in the world's process.");
-    if (screen && enabled("orphan_particles")) install_particle_cleanup();
-    if (screen && enabled("eye_target_interpolation")) install_eye_blend();
-    if (world && enabled("idle_sequence_consistency")) install_idle_consistency();
-    if (world && enabled("same_tick_walk_phase")) install_walk_phase();
-    if (world && enabled("npc_idle_pool")) install_npc_idle_pool();
-    if (screen && enabled("npc_move_yaw_blend")) install_move_yaw_blend();
-    if (world && enabled("npc_steering_damping")) install_steering_damping();
-    if (world && enabled("npc_move_yaw_smoothing")) install_move_yaw_smoothing();
+    live_eye_blend = enabled("eye_target_interpolation") ? 1 : 0;
+    live_idle_consistency = enabled("idle_sequence_consistency");
+    live_walk_phase = enabled("same_tick_walk_phase");
+    live_npc_idle_pool = enabled("npc_idle_pool");
+    live_move_yaw_blend = enabled("npc_move_yaw_blend");
+    live_steering_damping = enabled("npc_steering_damping");
+    live_move_yaw_smoothing = enabled("npc_move_yaw_smoothing");
+    live_posture_blend = enabled("npc_posture_blend");
+    water_clip_plane::live_enabled = enabled("water_clip_plane");
+    dsp_audio::live_enabled = enabled("dsp_spatial_fix");
+
+    if (screen && (enabled("orphan_particles") || enabled("pause_unseen_particles", "1"))) install_particle_cleanup();
+    if (screen && live_eye_blend) install_eye_blend();
+    if (world && live_idle_consistency) install_idle_consistency();
+    if (world && live_walk_phase) install_walk_phase();
+    if (world && live_npc_idle_pool) install_npc_idle_pool();
+    if (screen && live_move_yaw_blend) install_move_yaw_blend();
+    if (world && live_steering_damping) install_steering_damping();
+    if (world && live_move_yaw_smoothing) install_move_yaw_smoothing();
     if (screen && enabled("npc_pose_interpolation")) install_pose_interpolation();
-    if (screen && enabled("npc_posture_blend")) install_posture_blend();
+    if (screen && live_posture_blend) install_posture_blend();
     if (world) feeding_fixes::install_world();
     if (screen) feeding_fixes::install_screen();
-    if (screen && enabled("water_clip_plane")) water_clip_plane::install();
-    if (screen && enabled("dsp_spatial_fix")) dsp_audio::install();
+    if (screen && water_clip_plane::live_enabled) { water_tried = true; water_clip_plane::install(); }
+    if (screen && dsp_audio::live_enabled) { dsp_tried = true; dsp_audio::install(); }
     if (world) install_eye_glance(); // [EyeGlances] enabled=1/0
     if (screen) knox_eyes::install(); // [Tweaks] knox_relaxed_eyes
     perf_math::install(); // [Performance] fast_math, fast_memcpy, fast_stricmp across loaded game DLLs
     perf_runtime::install_common(); // [Performance] fast_timer, fast_cvar_lookup, fast_delta_bits, fast_prop_codec, fast_vstdlib
     if (screen) perf_runtime::install_screen(GetModuleHandleW(L"client.dll"));
+    if (screen) model_materials::install(); // [Performance] fast_missing_materials
+    if (screen) perf_render::install_screen(); // [Performance] fast_models, fast_shader_constants, remember_traces, fast_view, fast_memory_checks
+    if (screen) attached_parts::install(); // [Fixes] attached_parts
     if (world) perf_runtime::install_world();
-    if (!shutdown_subscribed) shutdown_subscribed = host->subscribe(host->context, BLSE_MSG_LEVEL_SHUTDOWN, reset_npc_state, nullptr) != 0;
+    fixes_started = true;
+    if (!shutdown_subscribed) {
+        shutdown_subscribed = host->subscribe(host->context, BLSE_MSG_LEVEL_SHUTDOWN, reset_npc_state, nullptr) != 0;
+        // Rays sent while the level was loading, before its own entity was there.
+        host->subscribe(host->context, BLSE_MSG_LEVEL_INIT, [](const char*, const void*, size_t, void*) { perf_render::trace_memory.forget(); }, nullptr);
+    }
 }
 
 // 1.0.1: after an engine restart (the console's _restart, or a settings change that restarts the
@@ -599,6 +807,19 @@ void BLSE_CALL start_when_ready(const char*, const void*, size_t, void*) {
 void BLSE_CALL rearm_after_restart(const char*, const void*, size_t, void*) {
     checked_module = nullptr;
     checked_result = false;
+    fixes_started = false;
+    particle_cleanup_installed = false;
+    attached_parts::installed = false;
+    water_tried = dsp_tried = false;
+    npc_idle_pool_installed = false;
+    walk_phase_installed = false;
+    idle_consistency_installed = false;
+    pose_build_installed = false;
+    eye_blend_installed = false;
+    posture_blend_installed = false;
+    steering_damping_installed = false;
+    move_yaw_smoothing_installed = false;
+    knox_eyes::client = 0; // the trampoline stays: a last frame of the old client may still use it
     pose_interpolation = false;
     pose_client_side = false;
     pose_client = 0;
@@ -619,9 +840,9 @@ extern "C" BLSE_EXPORT int BLSE_CALL BLSE_PluginLoad(const BLSE_HostAPI* api) {
     // BLSE's rule: check every field after `log` with BLSE_HOST_HAS before reading it.
     if (!api || api->api_version != BLSE_API_VERSION || !api->log) return 0;
     if (!BLSE_HOST_HAS(api, subscribe) || !BLSE_HOST_HAS(api, unsubscribe) || !BLSE_HOST_HAS(api, build_profile) ||
-        !BLSE_HOST_HAS(api, hook_function) || !BLSE_HOST_HAS(api, hook_call) || !BLSE_HOST_HAS(api, unhook) ||
+        !BLSE_HOST_HAS(api, hook_function) || !BLSE_HOST_HAS(api, hook_call) || !BLSE_HOST_HAS(api, hook_pointer) || !BLSE_HOST_HAS(api, unhook) ||
         !BLSE_HOST_HAS(api, ini_get) || !api->subscribe || !api->unsubscribe || !api->hook_function ||
-        !api->hook_call || !api->unhook || !api->ini_get) {
+        !api->hook_call || !api->hook_pointer || !api->unhook || !api->ini_get) {
         api->log("Engine Fixes not loaded: this BLSE is too old (0.6.1 or newer is required).");
         return 0;
     }
@@ -638,6 +859,10 @@ extern "C" BLSE_EXPORT int BLSE_CALL BLSE_PluginLoad(const BLSE_HostAPI* api) {
     loading::model_names::install(); // [Loading] model_name_cache (default off)
     loading::loose_stat::install(); // [Loading] loose_stat_fast (default off)
     loading::sound_precache::install(); // [Loading] sound_precache_index (default off)
+    host->subscribe(host->context, "mcm.changed", on_mcm_changed, nullptr);
+    if (BLSE_HOST_HAS(api, add_command) && api->add_command) {
+        api->add_command(api->context, "ef_reload", "Reload Engine Fixes live settings from engine_fixes.ini", cmd_ef_reload, nullptr);
+    }
     host->log("Waiting for client.dll before installing fixes.");
     return 1;
 }

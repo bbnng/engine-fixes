@@ -49,6 +49,10 @@ struct MoveYawState {
 SteeringState steering_states[256];
 ClampGuard clamp_guards[256];
 MoveYawState move_yaw_states[256];
+bool live_steering_damping = true;
+bool live_move_yaw_smoothing = true;
+bool steering_damping_installed = false;
+bool move_yaw_smoothing_installed = false;
 float steering_turn_rate = 360.0f, move_yaw_rate = 360.0f, steering_max_leg_angle = 30.0f, steering_follow = 0.4f;
 // While an NPC is walking forward (faces_move: no facing target, not walking backwards), any large
 // move_yaw is temporary body-turn lag during obstacle/NPC avoidance (especially when checked_solve
@@ -381,6 +385,7 @@ bool clamp_move_facing(const void* motor, float* goal) {
     return false;
 }
 int __fastcall record_move_facing(void* motor, void*, const float* goal) {
+    if (!live_steering_damping) return original_move_facing(motor, goal);
     watch_waypoint_progress(motor, goal);
     const bool clamped = clamp_move_facing(motor, const_cast<float*>(goal));
     const int result = original_move_facing(motor, goal);
@@ -391,6 +396,7 @@ int __fastcall record_move_facing(void* motor, void*, const float* goal) {
 char __fastcall damp_run_move_solver(void* solver, void*, const float* goal, void* trace, float probe,
                                      char oscillation, float* out) {
     const char solved = original_run_move_solver(solver, goal, trace, probe, oscillation, out);
+    if (!live_steering_damping) return solved;
     __try {
         const void* npc = *reinterpret_cast<void* const*>(static_cast<const unsigned char*>(solver) + 4);
         if (npc) clamp_guard(npc).solver_time = server_time();
@@ -424,6 +430,7 @@ char __fastcall damp_run_move_solver(void* solver, void*, const float* goal, voi
 
 // Solve copies its result into goal.dir (+12) before checking it, so the retry restores it first.
 char __fastcall checked_solve(void* solver, void*, float* goal, float probe, float* out) {
+    if (!live_steering_damping) return original_solve(solver, goal, probe, out);
     float dir[3] = {};
     bool saved = false;
     __try { std::memcpy(dir, goal + 3, sizeof(dir)); saved = true; } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -450,6 +457,7 @@ char __fastcall checked_solve(void* solver, void*, float* goal, float probe, flo
 }
 
 int __fastcall smooth_apply_move_yaw(void* npc, void*, int argument) {
+    if (!live_move_yaw_smoothing) return original_apply_move_yaw(npc, argument);
     auto field = reinterpret_cast<float*>(static_cast<unsigned char*>(npc) + 0x63ec);
     const float raw = *field;
     bool changed = false;
@@ -473,13 +481,14 @@ int __fastcall smooth_apply_move_yaw(void* npc, void*, int argument) {
 
 
 void install_steering_damping() {
+    steering_turn_rate = setting_number("npc_steering_turn_rate", "360", 30.0f, 3600.0f);
+    steering_max_leg_angle = setting_number("npc_steering_max_leg_angle", "30", 0.0f, 180.0f);
+    steering_follow = setting_number("npc_steering_follow", "0.4", 0.05f, 1.0f);
+    if (steering_damping_installed) return;
     if (!server_profile_supported()) { host->log("NPC steering damping disabled: unsupported server profile."); return; }
     const auto module = GetModuleHandleW(L"vampire.dll");
     if (!module) return;
     server_base = reinterpret_cast<std::uintptr_t>(module);
-    steering_turn_rate = setting_number("npc_steering_turn_rate", "360", 30.0f, 3600.0f);
-    steering_max_leg_angle = setting_number("npc_steering_max_leg_angle", "30", 0.0f, 180.0f);
-    steering_follow = setting_number("npc_steering_follow", "0.4", 0.05f, 1.0f);
     // Solve first: without the retry safety net, damping is not installed at all.
     const unsigned char solve_bytes[] = {0x83,0xec,0x68,0x55,0x56};
     void* solve = nullptr;
@@ -511,19 +520,21 @@ void install_steering_damping() {
         return;
     }
     original_run_move_solver = reinterpret_cast<RunMoveSolverFn>(solver);
+    steering_damping_installed = true;
     char message[512];
     sprintf_s(message, "NPC steering damping enabled: direction turns at most %.0f deg/s or the NPC's body turn rate; legs kept within %.0f deg of the body (0 = off); follow %.2f per think; failed checks retried with the game's direction.", steering_turn_rate, steering_max_leg_angle, steering_follow);
     host->log(message);
 }
 
 void install_move_yaw_smoothing() {
+    move_yaw_rate = setting_number("npc_move_yaw_rate", "360", 30.0f, 3600.0f);
+    walk_max_move_yaw = setting_number("npc_walk_max_move_yaw", "10", 0.0f, 180.0f);
+    walk_move_yaw_rate = setting_number("npc_walk_move_yaw_rate", "120", 15.0f, 3600.0f);
+    if (move_yaw_smoothing_installed) return;
     if (!server_profile_supported()) { host->log("NPC move_yaw smoothing disabled: unsupported server profile."); return; }
     const auto module = GetModuleHandleW(L"vampire.dll");
     if (!module) return;
     server_base = reinterpret_cast<std::uintptr_t>(module);
-    move_yaw_rate = setting_number("npc_move_yaw_rate", "360", 30.0f, 3600.0f);
-    walk_max_move_yaw = setting_number("npc_walk_max_move_yaw", "10", 0.0f, 180.0f);
-    walk_move_yaw_rate = setting_number("npc_walk_move_yaw_rate", "120", 15.0f, 3600.0f);
     const unsigned char bytes[] = {0xd9,0x81,0xec,0x63,0x00,0x00};
     void* original_apply = nullptr;
     if (host->hook_function(host->context, reinterpret_cast<void*>(server_base + 0x2bf310), bytes, sizeof(bytes),
@@ -532,6 +543,7 @@ void install_move_yaw_smoothing() {
         return;
     }
     original_apply_move_yaw = reinterpret_cast<ApplyMoveYawFn>(original_apply);
+    move_yaw_smoothing_installed = true;
     char message[256];
     sprintf_s(message, "NPC move_yaw smoothing enabled: leg direction changes at most %.0f deg/s (forward walk capped to +-%.0f deg at %.0f deg/s).",
               move_yaw_rate, walk_max_move_yaw, walk_move_yaw_rate);

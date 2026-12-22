@@ -119,15 +119,27 @@ void install_at(std::uintptr_t base) {
     requested=true;
     host->log("Loading server sound index enabled: native sound manager only; needs startup_trace=1 and startup_pack_prefix=1.");
 }
+bool wanted=false; // as the setting was when install() last ran
 void install() {
     if(attempted) return; attempted=true;
-    if(!configured()) return;
+    wanted=configured();
+    if(!wanted) return;
     if(!api_ready() || !server_profile_supported()) { host->log("Loading server sound index disabled: unsupported API/profile."); return; }
     const auto module=GetModuleHandleW(L"vampire.dll");
     if(!module) {
         host->log("Loading server sound index disabled: vampire.dll unavailable."); return;
     }
     install_at(reinterpret_cast<std::uintptr_t>(module));
+}
+void reload() {
+    if(gone) return;
+    const bool want=configured();
+    if(original) {
+        requested=want;
+    } else if(want!=wanted) { // what could not be installed is not tried again at every change
+        attempted=false;
+        install();
+    }
 }
 } }
 #endif

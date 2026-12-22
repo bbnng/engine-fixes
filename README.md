@@ -18,6 +18,7 @@ A [BLSE](https://github.com/bbnng/bloodlines-script-extender) plugin for *Vampir
 | `npc_pose_interpolation` | NPC leg movement is blended every frame instead of updating 10 times a second |
 | `npc_anim_time_fix` | NPC animations no longer freeze or run ahead between the game's 10 updates a second |
 | `npc_posture_blend` | Smoothly blends NPC posture transitions (standing, seated, low, lying) |
+| `attached_parts` | Signs and other parts fixed to a turning door move exactly with it, such as the "Blood Bank" sign on the Santa Monica clinic |
 | `water_clip_plane` | Fixes fixed-function water clip planes so water refraction passes do not corrupt non-bumped surfaces |
 | `dsp_spatial_fix` | Fixes hollow/echoey Environmental Effects (`dsp_on 1`) audio by bypassing the buggy master-bus wall-delay (`dsp_spatial` preset 40) and guarding `MDY_Alloc`'s `+INF` rate overflow |
 | `feeding_victim_animation` | Stops feeding victims (especially patrolling/walking NPCs) from snapping upright into standing idle mid-feed, and keeps mismatched attacker/victim animations in sync |
@@ -36,6 +37,13 @@ A [BLSE](https://github.com/bbnng/bloodlines-script-extender) plugin for *Vampir
 | `fast_richtext` | `O(log N)` binary search for console `RichText::GetCursorLine` |
 | `fast_cvar_lookup` | `O(1)` hash cache for `CCvar::FindVar` |
 | `fast_delta_bits`, `fast_prop_codec`, `fast_vstdlib` | Fast delta-bit, network property codec and `vstdlib.dll` string paths |
+| `fast_models` | SSE2 for facial shapes, bone matrices, vector lengths and hanging cables |
+| `fast_shader_constants` | SSE2 for comparing, copying and transposing shader constants |
+| `fast_view` | SSE2 for the checks of what is in view, and earlier fetching of the level's data |
+| `remember_traces` | A ray against the level that was sent before gets the same answer without the search |
+| `fast_memory_checks` | The Unofficial Patch's repeated questions to Windows about the game's memory are asked once per clock tick |
+| `fast_missing_materials` | A model's missing materials are searched once instead of about ten times (shorter hitch when a character first appears) |
+| `pause_unseen_particles` | Rain, fire and similar effects that are out of sight stand still |
 
 **Speed** (`[Startup]` and `[Loading]`)
 
@@ -68,7 +76,7 @@ Every part checks the game files and the exact code it changes before changing a
 
 ## Installing
 
-Copy the `Bin` folder from the release archive into the game folder (next to `Vampire.exe`). Settings are in `Bin/loader/blse/mods/engine_fixes/engine_fixes.ini` (fixes, speed and tweaks) and `Bin/loader/engine_fixes_intro.ini` (startup companion). Settings files from 1.0 still work, but without `[Startup]` and `[Loading]` the speed settings stay off.
+Copy the `Bin` folder from the release archive into the game folder (next to `Vampire.exe`). Settings are in `Bin/loader/blse/mods/engine_fixes/engine_fixes.ini` (fixes, speed and tweaks) and `Bin/loader/engine_fixes_intro.ini` (startup companion). Changes made in GiltUI's mod menu apply while you play, except `[Startup]`, which needs a restart; `[Loading]` applies from the next load. The console command `ef_reload` reads `engine_fixes.ini` again. Settings files from 1.0 still work, but without `[Startup]` and `[Loading]` the speed settings stay off.
 
 ## Building
 

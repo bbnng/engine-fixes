@@ -1,4 +1,4 @@
-Engine Fixes and Tweaks 1.4.1
+Engine Fixes and Tweaks 1.5
 for Vampire: The Masquerade - Bloodlines
 ==========================================
 
@@ -80,6 +80,8 @@ FIXES
   or run ahead for a moment. They now keep moving evenly.
 - NPC posture snapping: NPC posture transitions (standing, seated, low, lying) are now
   blended smoothly.
+- Signs drifting off their doors: signs and other parts fixed to a turning door (such as the
+  "Blood Bank" sign on the Santa Monica clinic) now move exactly with it.
 - Water clip plane artifacts: fixed-function surfaces (such as the Santa Monica sewer canal
   floor) are no longer clipped by a double-transformed clip plane during water refraction.
 - Environmental Effects audio echo: enabling Environmental Effects (dsp_on 1) no longer
@@ -100,6 +102,13 @@ On by default in [Performance]; each can be switched off.
 - SSE2 math, memory copy, string compare, timer and angle-matrix optimizations.
 - Vtable-cached monitor camera casts, O(log N) console RichText line lookup, O(1) ConVar
   lookup cache, and faster delta-bit, property-codec and vstdlib helpers.
+- Faster drawing: faces, bones, cables, shader constants and visibility checks use SSE2, and
+  repeated rays against the level and memory checks are answered from memory. The picture
+  stays the same.
+- Shorter hitches when a character first appears: a model's missing materials are searched
+  once instead of about ten times.
+- Rain, fire and similar effects that are out of sight stand still instead of being
+  calculated in every frame.
 
 
 TWEAKS
@@ -123,8 +132,10 @@ SETTINGS
 --------
 Bin\loader\blse\mods\engine_fixes\engine_fixes.ini, grouped into fixes, speed and tweaks.
 Bin\loader\engine_fixes_intro.ini for the startup companion (for example, to keep the logo
-videos). Every option is explained in the files. 1 = on, 0 = off. Restart the game after
-changing anything.
+videos). Every option is explained in the files. 1 = on, 0 = off.
+Changes made in GiltUI's mod menu apply while you play, except the startup settings, which
+need a restart of the game; loading settings apply from the next load. After editing a file
+yourself, restart the game, or type ef_reload in the console for engine_fixes.ini.
 
 
 REPORTING A PROBLEM

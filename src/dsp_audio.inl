@@ -46,23 +46,29 @@ constexpr std::uintptr_t kDspProcessRva = 0x12F310;
 constexpr std::uintptr_t kSpatialIdLoadRva = 0x135F08;
 constexpr std::uintptr_t kIdspSpatialRva = 0x13176D0;
 
+SxSpatialFn orig_sx_spatial = nullptr;
 MdyAllocFn orig_mdy_alloc = nullptr;
 DspProcessFn orig_dsp_process = nullptr;
 const int* g_idsp_spatial = nullptr;
+bool live_enabled = true;
 
 inline void __cdecl sx_spatial_hook() {
+    if (!live_enabled && orig_sx_spatial) {
+        orig_sx_spatial();
+        return;
+    }
     // Master-bus wall-delay modulation disabled; genuine environmental presets (room/water/player/speaker) unaffected.
 }
 
 inline void* __cdecl mdy_alloc_hook(void* dly, float glide_sec, float rate_sec, float depth, float mix) {
-    if (!std::isfinite(rate_sec) || rate_sec <= 0.0f) {
+    if (live_enabled && (!std::isfinite(rate_sec) || rate_sec <= 0.0f)) {
         rate_sec = 0.0f;
     }
     return orig_mdy_alloc(dly, glide_sec, rate_sec, depth, mix);
 }
 
 inline void __cdecl dsp_process_hook(int idsp, int* pfront, int* prear, int count) {
-    if (g_idsp_spatial && idsp > 0 && idsp == *g_idsp_spatial) {
+    if (live_enabled && g_idsp_spatial && idsp > 0 && idsp == *g_idsp_spatial) {
         return;
     }
     orig_dsp_process(idsp, pfront, prear, count);
@@ -153,6 +159,7 @@ inline void install() {
             if (host->hook_function(host->context, base + kSxSpatialRva,
                     kSxSpatialDisplaced, sizeof(kSxSpatialDisplaced),
                     reinterpret_cast<void*>(&sx_spatial_hook), &orig_sx) == BLSE_HOOK_OK) {
+                orig_sx_spatial = reinterpret_cast<SxSpatialFn>(orig_sx);
                 ++hooked;
             }
         }

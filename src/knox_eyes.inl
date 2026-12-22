@@ -9,6 +9,7 @@ Rules original = nullptr;
 std::uintptr_t client = 0;
 DWORD thread = 0;
 float scale = 0.3f;
+bool live_enabled = true;
 bool applied_logged = false;
 
 bool model_is_knox(const char* name) {
@@ -53,7 +54,7 @@ Raw __fastcall draw_rules(void* self, void*, float* out) {
     const DWORD error = GetLastError();
     int indices[2] = {};
     float saved[2] = {};
-    const bool apply = GetCurrentThreadId() == thread && prepare(self, indices, saved);
+    const bool apply = live_enabled && GetCurrentThreadId() == thread && prepare(self, indices, saved);
     float* controls = reinterpret_cast<float*>(client + 0x4a4a90);
     if (apply) for (int i = 0; i < 2; ++i) controls[indices[i]] = saved[i] * scale;
     if (apply && !applied_logged && host && host->log) {
@@ -87,12 +88,14 @@ bool body_matches(std::uintptr_t base) {
     return true;
 }
 void install() {
-    if (!enabled("knox_relaxed_eyes")) return;
+    live_enabled = enabled("knox_relaxed_eyes");
+    scale = setting_number("knox_lid_raiser_scale", "0.3", 0.0f, 1.0f);
+    if (!live_enabled) return;
     const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"client.dll"));
+    if (original && client == base && base != 0) return;
     if (!supported(reinterpret_cast<HMODULE>(base)) || !body_matches(base)) {
         host->log("Knox relaxed eyes disabled: client layout differs or hook conflict."); return;
     }
-    scale = setting_number("knox_lid_raiser_scale", "0.3", 0.0f, 1.0f);
     void* trampoline = nullptr;
     if (host->hook_function(host->context, reinterpret_cast<void*>(base + 0xc3cd0),
         knox_rules_bytes, 6, reinterpret_cast<void*>(draw_rules), &trampoline) != BLSE_HOOK_OK) {

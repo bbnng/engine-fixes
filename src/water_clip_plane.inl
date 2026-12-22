@@ -53,6 +53,7 @@ constexpr std::uint32_t kVertexShaderFormat = 0x100;
 CommitClipPlanesFn original_commit = nullptr;
 std::uint32_t fixed_function_mask = 0;
 const unsigned char* hooked_module = nullptr;
+bool live_enabled = true;
 
 bool plane_differs(const float a[4], const float b[4]) {
     return a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3];
@@ -61,6 +62,17 @@ bool plane_differs(const float a[4], const float b[4]) {
 void __fastcall commit_clip_planes_hook(void* shader_api, void*) {
     if (!shader_api || !original_commit) return;
     auto* base = static_cast<unsigned char*>(shader_api);
+    if (!live_enabled) {
+        const std::uint32_t enabled_mask = *reinterpret_cast<std::uint32_t*>(base + kClipEnabledOffset);
+        const std::uint32_t to_reupload = fixed_function_mask & enabled_mask;
+        if (to_reupload != 0) {
+            auto& dirty_mask = *reinterpret_cast<std::uint32_t*>(base + kClipDirtyOffset);
+            dirty_mask |= to_reupload;
+            fixed_function_mask &= ~to_reupload;
+        }
+        original_commit(shader_api);
+        return;
+    }
     void* device = *reinterpret_cast<void**>(base + kDeviceOffset);
     const std::uint32_t enabled_mask = *reinterpret_cast<std::uint32_t*>(base + kClipEnabledOffset);
     void* material = *reinterpret_cast<void**>(base + kMaterialOffset);

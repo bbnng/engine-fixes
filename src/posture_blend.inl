@@ -18,6 +18,8 @@
 
 enum class PostureClass { Standing, Seated, Low, Lying, Transition };
 
+bool live_posture_blend = true;
+bool posture_blend_installed = false;
 float posture_blend_seated = 0.75f;
 float posture_blend_low = 0.85f;
 float posture_blend_lying = 1.00f;
@@ -118,7 +120,7 @@ TransitionTimeFn original_transition_time;
 
 float __cdecl smooth_posture_transition_time(const void* old_seq, const void* new_seq, float cycle) {
     const float native_time = original_transition_time(old_seq, new_seq, cycle);
-    if (!std::isfinite(native_time) || !(native_time > 0.0f) || !old_seq || !new_seq) return native_time;
+    if (!live_posture_blend || !std::isfinite(native_time) || !(native_time > 0.0f) || !old_seq || !new_seq) return native_time;
     __try {
         const char* old_name = seqdesc_name(old_seq);
         const char* new_name = seqdesc_name(new_seq);
@@ -130,14 +132,15 @@ float __cdecl smooth_posture_transition_time(const void* old_seq, const void* ne
 }
 
 void install_posture_blend() {
+    posture_blend_seated = setting_number("npc_posture_blend_seated", "0.75", 0.2f, 2.0f);
+    posture_blend_low = setting_number("npc_posture_blend_low", "0.85", 0.2f, 2.0f);
+    posture_blend_lying = setting_number("npc_posture_blend_lying", "1.00", 0.2f, 2.5f);
+    if (posture_blend_installed) return;
     const auto module = GetModuleHandleW(L"client.dll");
     if (!module || !supported(module)) {
         host->log("NPC posture blend fix disabled: unsupported or unavailable client.dll.");
         return;
     }
-    posture_blend_seated = setting_number("npc_posture_blend_seated", "0.75", 0.2f, 2.0f);
-    posture_blend_low = setting_number("npc_posture_blend_low", "0.85", 0.2f, 2.0f);
-    posture_blend_lying = setting_number("npc_posture_blend_lying", "1.00", 0.2f, 2.5f);
     const unsigned char expected[] = {0x83,0xec,0x08,0x56,0x8b,0x74,0x24,0x10,0x85,0xf6,0x57};
     void* trampoline = nullptr;
     if (host->hook_function(host->context, reinterpret_cast<unsigned char*>(module) + 0x8de30,
@@ -146,6 +149,7 @@ void install_posture_blend() {
         return;
     }
     original_transition_time = reinterpret_cast<TransitionTimeFn>(trampoline);
+    posture_blend_installed = true;
     char message[256];
     sprintf_s(message, "NPC posture blend fix enabled: standing <-> seated %.2fs, low/huddle %.2fs, lying/sleep %.2fs (client.dll+0x8DE30).",
               posture_blend_seated, posture_blend_low, posture_blend_lying);

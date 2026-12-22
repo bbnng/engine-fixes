@@ -205,10 +205,11 @@ void set_globals(std::uintptr_t base) {
     g.clients=reinterpret_cast<const volatile std::uintptr_t*>(base+0x12af1d8);
 }
 void install_at(std::uintptr_t base,bool trace,unsigned pacing);
+bool wanted = false; // pacing as it was when install() last ran
 // Once per process, in BLSE_PluginLoad after loading::install() (main thread, engine loaded).
 void install() {
     if (attempted) return; attempted=true;
-    const bool trace=enabled_probe; const unsigned pacing=configured_pacing();
+    const bool trace=enabled_probe; const unsigned pacing=configured_pacing(); wanted=pacing!=0;
     if (!trace && !pacing) return;
     if (!BLSE_HOST_HAS(host,add_task) || !host->add_task || !BLSE_HOST_HAS(host,hook_function) || !host->hook_function ||
         !BLSE_HOST_HAS(host,subscribe) || !host->subscribe) { host->log("Loading signon disabled: unsupported API."); return; }
@@ -241,6 +242,29 @@ void install_at(std::uintptr_t base,bool trace,unsigned pacing) {
     sprintf_s(line,"Loading signon %s; signon_fps_max=%u%s",trace?"tail diagnostics enabled":"diagnostics off",pacing_fps,
         pacing_fps?" (opt-in: fps_max raised for the frame limiter only while the local client is at signon 0 and unspawned; native value restored each call)":" (native frame pacing)");
     host->log(line);
+}
+void reload() {
+    if (gone) return;
+    const unsigned pacing = configured_pacing();
+    if (!orig_filter) {
+        if (pacing && !wanted) { // what could not be installed is not tried again at every change
+            attempted = false;
+            install();
+        }
+        wanted = pacing != 0;
+        return;
+    }
+    if (pacing && !g.fps_value) {
+        auto module = GetModuleHandleW(L"engine.dll");
+        if (!module || !identify_fps(reinterpret_cast<std::uintptr_t>(module))) {
+            pacing_fps = 0;
+            pacing_bits = 0;
+            return;
+        }
+    }
+    pacing_fps = pacing;
+    const float value = static_cast<float>(pacing);
+    std::memcpy(&pacing_bits, &value, 4);
 }
 } // namespace signon
 } // namespace loading

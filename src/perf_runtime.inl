@@ -260,6 +260,8 @@ inline void __fastcall fast_relink(void*) {} // the native body only pushes and 
 // (curtime - anim_time)/dt slams into the 2.0f clamp in ~10 ms and freezes for the remaining ~90 ms,
 // making NPCs briefly look like choppy low-refresh-rate / 8-bit stop-motion animation.
 inline void* const* g_client_engine_ptr = nullptr;
+inline bool g_live_npc_anim_time_fix = true;
+inline bool g_npc_anim_time_installed = false;
 
 inline float anim_time_interval_impl(float anim_time, float old_anim_time, float curtime) {
     if (!std::isfinite(anim_time) || !(anim_time > 0.0f)) return 1.0f;
@@ -281,6 +283,14 @@ inline float __fastcall fast_get_anim_time_interval(const unsigned char* self) {
     using GetTimeFn = float(__thiscall*)(void*, int);
     auto* vt = *reinterpret_cast<GetTimeFn* const*>(engine);
     const float curtime = vt[0x9C / 4](engine, 0);
+    if (!g_live_npc_anim_time_fix) {
+        const float dt = anim_time - old_anim_time;
+        if (!(dt > 0.0f)) return 1.0f;
+        const float factor = 1.0f + (curtime - anim_time) / dt;
+        if (factor > 2.0f) return 2.0f;
+        if (factor < 0.0f) return 0.0f;
+        return factor;
+    }
     return anim_time_interval_impl(anim_time, old_anim_time, curtime);
 }
 
@@ -827,6 +837,7 @@ inline int __cdecl fast_float_compare(const unsigned char* prop, BfBuf* b1, BfBu
 inline void reset_on_restart() {
     g_monitor_cache.clear();
     g_cvar_cache.clear();
+    g_npc_anim_time_installed = false;
 }
 
 inline bool module_range_ok(HMODULE mod, std::size_t rva, std::size_t size) {
@@ -1016,6 +1027,24 @@ inline void install_common() {
     }
 }
 
+inline void install_npc_anim_time_fix(HMODULE client_mod) {
+    g_live_npc_anim_time_fix = enabled("npc_anim_time_fix", "1");
+    if (!g_live_npc_anim_time_fix || g_npc_anim_time_installed || !client_mod || !supported(client_mod)) return;
+    const auto base = reinterpret_cast<unsigned char*>(client_mod);
+    static const unsigned char kAnimTimeHead[16] = {
+        0x51, 0x56, 0x8B, 0xF1, 0xD9, 0x46, 0x70, 0xD8, 0x66, 0x6C, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x05
+    };
+    if (std::memcmp(base + 0x8F960, kAnimTimeHead, sizeof(kAnimTimeHead)) == 0 &&
+        base[0x8F987] == 0x8B && base[0x8F988] == 0x0D &&
+        u32_at_equals(base + 0x8F989, reinterpret_cast<std::uintptr_t>(base) + 0x4A57D4)) {
+        g_client_engine_ptr = reinterpret_cast<void* const*>(base + 0x4A57D4);
+        if (perf_math::replace_function(base + 0x8F960, 7, reinterpret_cast<void*>(fast_get_anim_time_interval))) {
+            g_npc_anim_time_installed = true;
+            host->log("NPC animation timing continuity fix enabled (client.dll+0x8F960).");
+        }
+    }
+}
+
 inline void install_screen(HMODULE client_mod) {
     // O(log N) RichText::GetCursorLine (GameUI.dll+0x29250) — independent of client.dll build check
     if (enabled("fast_richtext", "1")) {
@@ -1075,19 +1104,7 @@ inline void install_screen(HMODULE client_mod) {
     }
 
     // 3. Smooth C_BaseAnimating::GetAnimTimeInterval (client.dll+0x8F960)
-    if (enabled("npc_anim_time_fix", "1")) {
-        static const unsigned char kAnimTimeHead[16] = {
-            0x51, 0x56, 0x8B, 0xF1, 0xD9, 0x46, 0x70, 0xD8, 0x66, 0x6C, 0xD9, 0x5C, 0x24, 0x04, 0xD9, 0x05
-        };
-        if (std::memcmp(base + 0x8F960, kAnimTimeHead, sizeof(kAnimTimeHead)) == 0 &&
-            base[0x8F987] == 0x8B && base[0x8F988] == 0x0D &&
-            u32_at_equals(base + 0x8F989, reinterpret_cast<std::uintptr_t>(base) + 0x4A57D4)) {
-            g_client_engine_ptr = reinterpret_cast<void* const*>(base + 0x4A57D4);
-            if (perf_math::replace_function(base + 0x8F960, 7, reinterpret_cast<void*>(fast_get_anim_time_interval))) {
-                host->log("NPC animation timing continuity fix enabled (client.dll+0x8F960).");
-            }
-        }
-    }
+    install_npc_anim_time_fix(client_mod);
 }
 
 inline void install_world() {

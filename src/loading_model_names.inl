@@ -2,7 +2,8 @@
 // Copyright (c) 2026 bigbannng. GPL-3.0-only with additional terms: see LICENSE and NOTICE.
 // Loading-only cache of UP FindModel's per-slot name normalization.
 // Original slot order and byte validation preserve aliases/first-match semantics.
-// Misses, brush names, non-C locale, foreign objects and gameplay remain native.
+// Misses, brush names, names with non-ASCII letters, foreign objects and gameplay remain native.
+// UP's function is found through the jump UP writes into the engine (moved_code.h).
 // [Loading] model_name_cache=1, requires loading_trace=1; an engine restart stops it.
 #ifndef ENGINE_FIXES_LOADING_MODEL_NAMES_INL
 #define ENGINE_FIXES_LOADING_MODEL_NAMES_INL
@@ -11,9 +12,9 @@ namespace names=EngineFixesModelNames;
 using Lookup=Raw(__thiscall*)(void*,const char*); // pointer in EAX; EDX is caller-clobbered
 Lookup original=nullptr;
 names::Cache cache;
-std::uintptr_t exe=0,expected_self=0;
+std::uintptr_t exe=0,expected_self=0,native_at=0;
 
-bool attempted=false,installed=false,gone=false,busy=false,resolved=false;
+bool attempted=false,installed=false,live_enabled=true,gone=false,busy=false,resolved=false,waiting=false; // waiting: for the first load
 unsigned open_id=0,pending_count=0,dropped=0;
 Tick fast_ticks=0,native_ticks=0;
 std::uint64_t native_calls=0;
@@ -37,14 +38,10 @@ void reported(const Session& s) {
     }
     if(dropped) { char line[100]; sprintf_s(line,"Loading model_names dropped_reports=%u",dropped); host->log(line); dropped=0; }
 }
-bool c_locale() {
-    __try { return exe && !*reinterpret_cast<const int*>(exe+0x3f660); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
 struct Busy { Busy(){busy=true;} ~Busy(){busy=false;} };
 Raw __fastcall lookup(void* self,void*,const char* query) {
-    if(!installed || gone || busy || GetCurrentThreadId()!=main_thread || !enabled_probe || !active || reporting ||
-       current.kind==startup || current.first_sim || reinterpret_cast<std::uintptr_t>(self)!=expected_self || !c_locale()) return original(self,query);
+    if(!installed || !live_enabled || gone || busy || GetCurrentThreadId()!=main_thread || !enabled_probe || !active || reporting ||
+       current.kind==startup || current.first_sim || reinterpret_cast<std::uintptr_t>(self)!=expected_self) return original(self,query);
     const DWORD incoming=GetLastError(); Busy guard;
     if(open_id!=current.id) { close_record(); open_id=current.id; }
     const Tick begin=clock_now(); void* found=nullptr; Raw result;
@@ -66,18 +63,34 @@ void BLSE_CALL restarted_event(const char*,const void*,size_t,void*) {
     host->log("Loading model-name cache stopped after an engine restart; it works again after restarting the game.");
 }
 #include "loading_model_names_bytes.inc"
-bool layout(std::uintptr_t executable,std::uintptr_t engine) {
-    unsigned char compare[sizeof compare_body]; std::memcpy(compare,compare_body,sizeof compare);
-    absolute(compare+14,executable+0x3f658);
-    if(!same_bytes(executable+0x86a0,lookup_body,sizeof lookup_body) || !same_bytes(executable+0x13520,compare,sizeof compare) ||
-       !same_bytes(engine+0xb8930,get_model_body,sizeof get_model_body)) return false;
+// The function the lookup compares names with is a CRT _strcmpi whose build differs between UP
+// releases; what the cache relies on is asked of it directly.
+using Compare=int(__cdecl*)(const char*,const char*);
+bool compares_names(Compare compare) {
     __try {
-        const auto site=reinterpret_cast<const unsigned char*>(engine+0xb87a0); std::int32_t relative;
-        std::memcpy(&relative,site+1,4);
-        if(site[0]!=0xe9 || engine+0xb87a5+relative!=executable+0x86a0) return false;
-        for(unsigned i=5;i<100;++i) if(site[i]!=0x90) return false;
-        return true;
+        return !compare("models/a_1.mdl","models/a_1.mdl") && !compare("","") && compare("models/a_1.mdl","models/a_2.mdl") &&
+            compare("models/b.mdl","models/a.mdl") && compare("models/a","models/a.mdl") && compare("models/a.mdl","models/a") && compare("","a");
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// Where UP's lookup is, or 0 with the reason.
+std::uintptr_t find_lookup(std::uintptr_t executable,std::uintptr_t engine,const char*& why) {
+    why="the engine's own model lookup differs";
+    if(!same_bytes(engine+0xb8930,get_model_body,sizeof get_model_body)) return 0;
+    __try {
+        const auto site=reinterpret_cast<const unsigned char*>(engine+0xb87a0);
+        moved_code::Image image;
+        why="Vampire.exe did not replace the engine's model lookup";
+        if(site[0]!=0xe9 || !moved_code::read_image(executable,image)) return 0;
+        const auto target=moved_code::relative_target(engine+0xb87a1);
+        if(!image.in_code(target,sizeof lookup_body)) return 0;
+        for(unsigned i=5;i<100;++i) if(site[i]!=0x90) return 0;
+        why="this Vampire.exe has another model lookup";
+        if(!moved_code::same_code(target,lookup_body,sizeof lookup_body,lookup_calls,_countof(lookup_calls))) return 0;
+        for(unsigned at:lookup_calls) if(!image.in_code(moved_code::relative_target(target+at))) return 0;
+        why="this Vampire.exe compares model names in another way";
+        if(!compares_names(reinterpret_cast<Compare>(moved_code::relative_target(target+lookup_calls[lookup_compare])))) return 0;
+        why=""; return target;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 bool configured() {
     if(!BLSE_HOST_HAS(host,ini_get) || !host->ini_get) return false;
@@ -86,12 +99,16 @@ bool configured() {
 }
 void install_at(std::uintptr_t executable,std::uintptr_t engine) {
     if(!main_thread || GetCurrentThreadId()!=main_thread) { host->log("Loading model-name cache disabled: probe main thread unavailable."); return; }
-    if(!layout(executable,engine)) { host->log("Loading model-name cache off: the game's model lookup is already changed by another mod (which may speed it up itself), or this game build differs. The game's own lookup is used; nothing is wrong."); return; }
+    const char* why=""; native_at=find_lookup(executable,engine,why);
+    if(!native_at) {
+        char line[256]; sprintf_s(line,"Loading model-name cache off: %s. The game's own lookup is used; nothing is wrong.",why);
+        host->log(line); return;
+    }
     if(session_finished || session_reported) { host->log("Loading model-name cache disabled: diagnostic observer already owned."); return; }
     exe=executable; expected_self=engine+0x1007598;
     const auto subscription=host->subscribe(host->context,BLSE_MSG_ENGINE_RESTART,restarted_event,nullptr);
     if(!subscription) { host->log("Loading model-name cache disabled: restart not followed."); return; }
-    if(!code_hook(executable,0x86a0,lookup_body,6,reinterpret_cast<void*>(lookup),reinterpret_cast<void**>(&original),"model_name_cache")) {
+    if(!code_hook(executable,static_cast<unsigned>(native_at-executable),lookup_body,6,reinterpret_cast<void*>(lookup),reinterpret_cast<void**>(&original),"model_name_cache")) {
         host->unsubscribe(host->context,subscription); return;
     }
     session_finished=finished; session_reported=reported; installed=true;
@@ -104,7 +121,8 @@ void BLSE_CALL first_load(const char*,const void*,size_t,void*) {
 }
 void install() {
     if(attempted) return; attempted=true;
-    if(!configured()) return;
+    live_enabled=configured();
+    if(!live_enabled) return;
     if(!enabled_probe || !api_ready() || !engine_base) { host->log("Loading model-name cache disabled: requires loading_trace=1 and supported probe/API."); return; }
     exe=reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     const auto before=host->subscribe(host->context,BLSE_MSG_BEFORE_LOAD,first_load,nullptr);
@@ -112,7 +130,17 @@ void install() {
     if(!host->subscribe(host->context,BLSE_MSG_LEVEL_CHANGE,first_load,nullptr)) {
         host->unsubscribe(host->context,before); host->log("Loading model-name cache disabled: level-change subscription failed."); return;
     }
+    waiting=true;
     host->log("Loading model-name cache pending: installing at the first save/area load after UP startup patches.");
+}
+void reload() {
+    if(gone) return;
+    const bool before=live_enabled;
+    live_enabled=configured();
+    if(live_enabled && !before && !installed && !resolved && !waiting) { // not again at every change
+        attempted=false;
+        install();
+    }
 }
 } }
 #endif

@@ -9,14 +9,15 @@
 #include <cstring>
 namespace EngineFixesModelNames {
 constexpr unsigned slots=1024,stride=0x184,name_size=128;
-struct Name { char text[name_size]; unsigned hash=0,length=0; };
+struct Name { char text[name_size]; unsigned hash=0,length=0; bool ascii=true; };
 inline bool normalize(const char* source,Name& out) {
-    out.hash=2166136261u; out.length=0; unsigned consumed=0; unsigned char previous=0;
+    out.hash=2166136261u; out.length=0; out.ascii=true; unsigned consumed=0; unsigned char previous=0;
     while(out.length<name_size-1 && *source) {
         if(++consumed>4096) return false; // unusual slash-only strings go native
         unsigned char c=static_cast<unsigned char>(*source++);
         if(c=='\\') c='/'; else if(c>='A' && c<='Z') c+=32;
         if(c=='/' && previous=='/') continue;
+        if(c>=0x80) out.ascii=false; // the game's comparison may fold these (locale): left to it
         out.text[out.length++]=static_cast<char>(c); previous=c;
         out.hash=(out.hash^c)*16777619u;
     }
@@ -30,7 +31,7 @@ struct Cache {
     bool find(const void* table,const char* query,void*& result) {
         ++queries;
         if(!query || !*query || *query=='*') { ++unsupported; return false; }
-        Name wanted; if(!normalize(query,wanted)) { ++unsupported; return false; }
+        Name wanted; if(!normalize(query,wanted) || !wanted.ascii) { ++unsupported; return false; }
         const auto first=static_cast<const char*>(table)+4;
         unsigned visited=0;
         for(unsigned i=0;i<slots;++i) {
@@ -43,6 +44,7 @@ struct Cache {
                 cached.valid=true; ++updates;
             }
             const auto& name=cached.normalized;
+            if(!name.ascii) { checks+=visited; ++unsupported; return false; }
             if(name.hash==wanted.hash && name.length==wanted.length && !std::memcmp(name.text,wanted.text,name.length)) {
                 checks+=visited; ++hits; result=const_cast<char*>(live); return true;
             }
